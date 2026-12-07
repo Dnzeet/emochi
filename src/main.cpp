@@ -1,30 +1,35 @@
 // Emochi - emoji ala Dasai Mochi untuk LilyGo T-Display (ESP32, 240x135)
-// Fitur: 30+ ekspresi berwarna RGB565, animasi halus, Local AI (Markov + kepribadian + energi),
-//        mini-game 2 tombol, deteksi charging, auto-sleep, dan penyimpanan state di NVS.
+// Fitur: Jelly/Spring Physics, Dunia Hidup (kupu-kupu, ngemil, hujan), Aksesoris & Level,
+//        QR Code + Live Web Control (touchpad mata real-time & speech bubble),
+//        30+ ekspresi RGB565, Local AI (Markov + kepribadian + energi), Mini-Game 2 tombol.
 //
 // Kontrol:
-// - Tombol atas (GPIO35): klik = info baterai | dobel klik = power off | klik lagi = nyala | tahan = atur kecerahan
-// - Tombol bawah (GPIO0): klik = colek (1-2x bingung/senang, 3-4x marah, 5x+ pusing) | tahan = ganti mood
-// - Combo (klik tombol atas + bawah bersamaan): mulai Mini-Game Tebak Arah
-// - Mode kecerahan: tombol atas = terang (+), tombol bawah = redup (-), otomatis tersimpan
+// - Tombol atas (GPIO35): klik = info baterai | dobel klik = power off | tahan = atur kecerahan
+// - Tombol bawah (GPIO0): klik = colek | tahan = ganti mood
+// - Combo tap (atas + bawah bersamaan <600ms): Mini-Game Tebak Arah
+// - Combo tahan (atas + bawah bersamaan >=800ms): Toggle Wi-Fi Live Control + QR Code
 
 #include <Arduino.h>
 #include <TFT_eSPI.h>
+#include <WiFi.h>
+#include <WebServer.h>
 #include <math.h>
 #include <string.h>
 #include <stdio.h>
 #include <esp_sleep.h>
 #include <Preferences.h>
+#include "web_ui.h"
 
 #define BTN_POWER 35   // tombol atas
 #define BTN_POKE  0    // tombol bawah
 #define BL_CH      0   // kanal PWM backlight
 #define BAT_PIN   34   // ADC baterai (pembagi 2:1)
-#define BAT_EN    14   // enable pengukuran baterai (diabaikan kalau tidak terpasang di board)
+#define BAT_EN    14   // enable pengukuran baterai
 #define ROTATION 1   // ubah ke 3 kalau tampilan terbalik
 
 TFT_eSPI tft;
 TFT_eSprite spr(&tft);
+WebServer server(80);
 
 const uint16_t BG     = TFT_BLACK;
 const uint16_t FG     = TFT_WHITE;
@@ -34,7 +39,9 @@ const uint16_t GOLD   = 0xFEA0;
 const uint16_t PINK   = 0xFC9F;
 const uint16_t CYAN   = 0x5E7F;
 const uint16_t GREEN  = 0x07E0;
+const uint16_t ORANGE = 0xFD20;
 const uint16_t GRAY   = 0x8C71;
+const uint16_t DARK   = 0x2104;
 
 // ---- ID ekspresi ----
 // 0 normal | 1 melirik | 2 kaget | 3 menguap | 4 ngantuk | 5 sedih | 6 cool | 7 curiga
@@ -45,7 +52,6 @@ const uint16_t GRAY   = 0x8C71;
 
 const int NUM_MOODS = 6;
 const int POOL_SIZE = 8;
-// Mood: 0 normal, 1 happy, 2 sleepy, 3 grumpy, 4 malu/cinta, 5 sedih
 const uint8_t POOL[NUM_MOODS][POOL_SIZE] = {
   {0, 1, 21, 16, 7, 13, 23, 8},
   {23, 12, 13, 25, 18, 11, 24, 6},
@@ -62,61 +68,85 @@ int W, H, centerX, centerY, eyeL_X, eyeR_X;
 int emojiState = 0, stateTimer = 0, loopCounter = 0;
 int sineIndex = 0, floatingY = 0, baseEyeY = 0, mouthY = 0;
 int currentMood = 0, moodTimer = 0;
-int blinkPhase = 0, blinkTimer = 0;
-int blinkCooldown = 80;
+int blinkPhase = 0, blinkTimer = 0, blinkCooldown = 80;
 bool doubleBlinkPending = false;
 int reactionTimer = 0, pressCount = 0, pressDecay = 0;
 int zOffset = 0, zCounter = 0;
 
-// lirikan mata halus (interpolasi 2D)
+// Jelly / Spring-Damper Physics
+float springY = 0.0f, velY = 0.0f;
+float eyeLagY = 0.0f;
+float squashF = 100.0f, squashVel = 0.0f;
+
+// Lirikan mata halus (2D)
 float curLookX = 0.0f, curLookY = 0.0f;
 float targetLookX = 0.0f, targetLookY = 0.0f;
 int nextLookIn = 60;
+uint32_t webLookUntil = 0;
 
-// efek glitch singkat saat di-spam
 int glitchFrames = 0;
 
-uint32_t lastFrame = 0;
-uint32_t lastInteractAt = 0;
-const uint32_t IDLE_SLEEP_MS = 300000;      // 5 menit tanpa interaksi (saat pakai baterai) -> tidur
-const uint32_t IDLE_OFF_MS   = 330000;      // 5.5 menit -> deep sleep
+uint32_t lastFrame = 0, lastInteractAt = 0;
+const uint32_t IDLE_SLEEP_MS = 300000;
+const uint32_t IDLE_OFF_MS   = 330000;
 bool idleSleepEntered = false;
 
-// interaksi & Local AI: perhatian, energi, kepribadian (tersimpan di NVS)
-int attention = 75, energy = 80;
-int affection = 50, temper = 25;
+// Local AI + Level & Aksesoris (NVS)
+int attention = 75, energy = 80, affection = 50, temper = 25;
 int attnTimer = 0, energyTimer = 0, moodHold = 0;
+uint16_t xp = 0;
+uint8_t level = 1, accessory = 0; // 0:polos, 1:beanie, 2:pita, 3:headset, 4:halo, 5:mahkota
 bool stateDirty = false;
 uint32_t lastStateSave = 0;
 
-// tombol & debounce
+// Ambient Background Particles
+struct AmbDot { int16_t x, y; int8_t vx, vy; uint8_t life; };
+AmbDot amb[14];
+
+// Spontaneous World Events
+enum WorldEvent { EVT_NONE = 0, EVT_BUTTERFLY = 1, EVT_SNACK = 2, EVT_RAIN = 3 };
+int worldEvent = EVT_NONE, evtTimer = 0, nextEvtIn = 900;
+float evtX = 0, evtY = 0;
+
+// Wi-Fi Live Control & Speech Bubble
+bool wifiOn = false, qrShowOn = false;
+char speechText[48] = "";
+uint32_t speechUntil = 0;
+
+// Tombol & Debounce
 bool prevTop = true, prevBot = true;
 uint32_t topChangeAt = 0, botChangeAt = 0;
 bool debTop = true, debBot = true;
-uint32_t lastTopPress = 0, botDownAt = 0, topDownAt = 0;
+uint32_t lastTopPress = 0, botDownAt = 0, topDownAt = 0, comboDownAt = 0;
 bool haveTop = false, longDone = false, topLongDone = false;
-bool comboHandled = false;
+bool comboActive = false, comboLongDone = false;
 
-// kecerahan (1..10 = 10%..100%), tersimpan di NVS
+// Kecerahan (1..10), tersimpan di NVS
 Preferences prefs;
 uint8_t brightness = 10;
 bool setMode = false, brightDirty = false;
 uint32_t setUntil = 0;
 
-// baterai & deteksi charging
+// Baterai & Charging
 int vbat = 0, prevVbat = 0, battPct = 0, critCount = 0, riseCount = 0;
 bool battValid = false, lowBattery = false, isCharging = false, battShowOn = false;
 uint32_t battShowUntil = 0;
 
-// transisi antar ekspresi
+// Transisi ekspresi
 bool trans = false;
 int transFrame = 0, pendingState = 0;
 const uint8_t TRANS_PCT[5] = {75, 45, 20, 45, 75};
 
-// mini-game 2 tombol (Tebak Arah Bintang)
+// Mini-Game 2 tombol
 bool gameMode = false;
-int gameRound = 0, gameScore = 0, gameTarget = 0, gameTimer = 0;
-int gameFeedback = 0; // 0=tunggu, 1=benar, -1=salah
+int gameRound = 0, gameScore = 0, gameTarget = 0, gameTimer = 0, gameFeedback = 0;
+
+// ================= deklarasi awal =================
+static void bounce(float impulse, float squashTarget);
+static void go(int s, int react);
+static void startWorldEvent(int evt);
+static void gainXP(uint16_t amount);
+static void doPoke();
 
 // ================= helper gambar =================
 
@@ -247,8 +277,7 @@ static void angryVein(int x, int y, uint16_t c) {
 }
 
 static void batteryIcon(int x, int y, int w, int h, int pct, uint16_t col) {
-  int r = h / 3;
-  int cy = y + h / 2;
+  int r = h / 3, cy = y + h / 2;
   spr.fillCircle(x + w, cy, h / 5 + 1, GRAY);
   spr.fillRoundRect(x, y, w, h, r, GRAY);
   spr.fillRoundRect(x + 2, y + 2, w - 4, h - 4, r > 2 ? r - 2 : 1, BG);
@@ -266,11 +295,145 @@ static bool canBlink(int s) {
   return s == 0 || s == 1 || s == 5 || s == 7 || s == 16 || s == 21 || s == 22 || s == 25;
 }
 
-// ================= render =================
+// ================= ambient world, aksesoris & speech =================
+
+static void initAmbient() {
+  for (int i = 0; i < 14; i++) {
+    amb[i].x = random(0, W);
+    amb[i].y = random(0, H);
+    amb[i].vx = random(-1, 2);
+    amb[i].vy = random(1, 3);
+    amb[i].life = random(10, 80);
+  }
+}
+
+static void drawAmbientBg() {
+  bool rain = (worldEvent == EVT_RAIN) || (currentMood == 2 || currentMood == 5);
+  for (int i = 0; i < 14; i++) {
+    if (rain) {
+      amb[i].y += amb[i].vy * 2 + 1;
+      amb[i].x -= 1;
+      if (amb[i].y >= H) { amb[i].y = 0; amb[i].x = random(0, W); }
+      if (amb[i].x < 0) amb[i].x = W - 1;
+      spr.drawFastVLine(amb[i].x, amb[i].y, 5, (worldEvent == EVT_RAIN) ? CYAN : DARK);
+    } else {
+      amb[i].life++;
+      if ((amb[i].life / 12) % 3 != 0) {
+        uint16_t col = (currentMood == 1 || currentMood == 4) ? ((i % 3 == 0) ? GOLD : DARK) : DARK;
+        spr.drawPixel(amb[i].x, amb[i].y, col);
+      }
+      if (amb[i].life > 120) {
+        amb[i].x = random(0, W);
+        amb[i].y = random(0, H);
+        amb[i].life = 0;
+      }
+    }
+  }
+}
+
+static void drawAccessory() {
+  if (accessory == 0) return;
+  int topY = baseEyeY - 46 + (int)roundf(eyeLagY * 1.2f);
+  int cx = centerX;
+
+  switch (accessory) {
+    case 1: // Beanie
+      spr.fillCircle(cx, topY - 2, 24, RED);
+      spr.fillRect(cx - 26, topY - 2, 52, 26, BG);
+      spr.fillRoundRect(cx - 26, topY - 8, 52, 9, 4, FG);
+      spr.fillCircle(cx, topY - 25, 6, FG);
+      break;
+    case 2: // Pita
+      spr.fillTriangle(cx + 22, topY + 2, cx + 8, topY - 8, cx + 8, topY + 12, PINK);
+      spr.fillTriangle(cx + 22, topY + 2, cx + 36, topY - 8, cx + 36, topY + 12, PINK);
+      spr.fillCircle(cx + 22, topY + 2, 4, RED);
+      break;
+    case 3: // Headset Gaming
+      arch(cx, baseEyeY - 12 + (int)roundf(eyeLagY), 64, 5, CYAN);
+      spr.fillRoundRect(cx - 72, baseEyeY - 14, 12, 28, 5, CYAN);
+      spr.fillRoundRect(cx + 60, baseEyeY - 14, 12, 28, 5, CYAN);
+      break;
+    case 4: // Halo
+      spr.drawEllipse(cx, topY - 12, 22, 6, GOLD);
+      spr.drawEllipse(cx, topY - 13, 22, 6, YEL);
+      break;
+    case 5: // Mahkota
+      spr.fillRect(cx - 18, topY - 4, 36, 7, GOLD);
+      spr.fillTriangle(cx - 18, topY - 4, cx - 18, topY - 18, cx - 6, topY - 4, GOLD);
+      spr.fillTriangle(cx - 8, topY - 4, cx, topY - 22, cx + 8, topY - 4, YEL);
+      spr.fillTriangle(cx + 6, topY - 4, cx + 18, topY - 18, cx + 18, topY - 4, GOLD);
+      spr.fillCircle(cx, topY - 1, 2, RED);
+      break;
+  }
+}
+
+static void drawWorldEvent() {
+  if (worldEvent == EVT_BUTTERFLY) {
+    int bx = (int)evtX, by = (int)evtY;
+    int flap = (loopCounter % 6 < 3) ? 6 : 2;
+    spr.fillTriangle(bx, by, bx - 9, by - flap, bx - 7, by + 5, PINK);
+    spr.fillTriangle(bx, by, bx + 9, by - flap, bx + 7, by + 5, GOLD);
+    spr.fillCircle(bx, by, 2, FG);
+  } else if (worldEvent == EVT_SNACK) {
+    int sx = (int)evtX, sy = (int)evtY;
+    int bite = (evtTimer < 40) ? (40 - evtTimer) / 10 : 0;
+    if (bite < 4) {
+      spr.fillCircle(sx, sy, 13, ORANGE);
+      spr.fillCircle(sx, sy - 1, 10, PINK);
+      spr.fillCircle(sx, sy, 4, BG);
+      if (bite > 0) spr.fillCircle(sx + 8, sy - 4, 5 + bite, BG);
+    }
+  }
+}
+
+static void drawSpeechBubble() {
+  if (speechText[0] == '\0' || millis() > speechUntil) return;
+  int len = strlen(speechText);
+  int bw = min(W - 16, len * 6 + 16);
+  int bx = (W - bw) / 2, by = 4;
+  spr.fillRoundRect(bx, by, bw, 20, 7, FG);
+  spr.fillTriangle(centerX - 4, by + 20, centerX + 4, by + 20, centerX, by + 26, FG);
+  spr.setTextColor(BG, FG);
+  spr.setTextSize(1);
+  spr.drawString(speechText, bx + 8, by + 6, 1);
+}
+
+static void drawQRScreen() {
+  spr.fillSprite(BG);
+  int scale = 4;
+  int qrSize = 25 * scale; // 100px
+  int qx = 12, qy = (H - qrSize) / 2;
+  spr.fillRoundRect(qx - 5, qy - 5, qrSize + 10, qrSize + 10, 6, FG);
+  for (int r = 0; r < 25; r++) {
+    uint32_t row = QR_URL[r];
+    for (int c = 0; c < 25; c++) {
+      if ((row >> (24 - c)) & 1) {
+        spr.fillRect(qx + c * scale, qy + r * scale, scale, scale, BG);
+      }
+    }
+  }
+  int tx = qx + qrSize + 14;
+  spr.setTextColor(CYAN, BG);
+  spr.setTextSize(2);
+  spr.drawString("Emochi", tx, 18, 1);
+  spr.setTextColor(FG, BG);
+  spr.setTextSize(1);
+  spr.drawString("1. WiFi: Emochi-Pet", tx, 48, 1);
+  spr.drawString("2. Scan QR / buka:", tx, 64, 1);
+  spr.setTextColor(GOLD, BG);
+  spr.drawString("192.168.4.1", tx, 78, 1);
+  spr.setTextColor(GRAY, BG);
+  spr.drawString("Klik tombol: tutup", tx, 108, 1);
+}
+
+// ================= render wajah =================
 
 static void drawFace() {
   spr.fillSprite(BG);
-  int by = baseEyeY, my = mouthY;
+  drawAmbientBg();
+
+  int by = baseEyeY + (int)roundf(eyeLagY);
+  int my = mouthY + (int)roundf(eyeLagY * 0.8f);
   int cx = centerX, L = eyeL_X, R = eyeR_X;
   int p = SINE[sineIndex];
   int lx = (int)roundf(curLookX);
@@ -280,7 +443,7 @@ static void drawFace() {
 
   switch (emojiState) {
 
-    case 0:                                   // normal
+    case 0:
       tall(L + lx / 3, by - 22 + ly / 2, by + 22 + ly / 2);
       tall(R + lx / 3, by - 22 + ly / 2, by + 22 + ly / 2);
       spr.fillRect(cx - 9, my, 18, 6, FG);
@@ -288,13 +451,13 @@ static void drawFace() {
       spr.fillRect(cx + 8, my - 4, 5, 5, FG);
       break;
 
-    case 1:                                   // melirik halus
+    case 1:
       tall(L + lx, by - 22 + ly, by + 22 + ly);
       tall(R + lx, by - 22 + ly, by + 22 + ly);
       spr.fillRect(cx - 6, my, 12, 6, FG);
       break;
 
-    case 2: {                                 // kaget (O_O + !)
+    case 2:
       ring(L, by, 21, 5, FG);
       ring(R, by, 21, 5, FG);
       spr.fillCircle(L + lx / 2, by + ly / 2, 5, FG);
@@ -303,9 +466,8 @@ static void drawFace() {
       thickLine(cx + 68, by - 34, cx + 68, by - 10, 5, GOLD);
       spr.fillCircle(cx + 68, by, 3, GOLD);
       break;
-    }
 
-    case 3: {                                 // menguap (yawn)
+    case 3: {
       int ph = (loopCounter % 40);
       int mr = (ph < 20) ? (4 + ph / 2) : (14 - (ph - 20) / 2);
       if (mr < 4) mr = 4;
@@ -316,7 +478,7 @@ static void drawFace() {
       break;
     }
 
-    case 26: {                                // bingung
+    case 26: {
       int t = ((loopCounter / 14) % 2) ? 4 : -4;
       tall(L + 5, by - 14 - t, by + 10 - t);
       tall(R + 5, by - 14 + t, by + 10 + t);
@@ -326,7 +488,7 @@ static void drawFace() {
       break;
     }
 
-    case 4:                                   // mengantuk
+    case 4:
       spr.fillRect(L - 17, by, 34, 26, FG);
       spr.fillCircle(L, by + 26, 17, FG);
       spr.fillRect(R - 17, by, 34, 26, FG);
@@ -334,7 +496,7 @@ static void drawFace() {
       spr.fillRect(cx - 9, my + 2, 18, 5, FG);
       break;
 
-    case 5:                                   // sedih
+    case 5:
       tall(L, by - 22, by + 33);
       tall(R, by - 22, by + 33);
       spr.fillRect(cx - 9, my + 6, 18, 5, FG);
@@ -342,7 +504,7 @@ static void drawFace() {
       spr.fillRect(cx + 4, my + 1, 5, 5, FG);
       break;
 
-    case 6: {                                 // cool (kacamata hitam + kilau)
+    case 6: {
       spr.fillRect(L - 24, by - 14, 46, 26, FG);
       spr.fillRect(R - 22, by - 14, 46, 26, FG);
       spr.fillRect(cx - 10, by - 10, 20, 6, FG);
@@ -356,13 +518,13 @@ static void drawFace() {
       break;
     }
 
-    case 7:                                   // curiga
+    case 7:
       tall(L, by - 22, by + 22);
       tall(R, by - 36, by + 8);
       spr.fillRect(cx - 8, my + 2, 16, 5, FG);
       break;
 
-    case 8: {                                 // vibing / musik
+    case 8: {
       int bop = (loopCounter % 12 < 6) ? -2 : 2;
       arch(L, by + 6 + bop, 17, 6, FG);
       arch(R, by + 6 - bop, 17, 6, FG);
@@ -374,7 +536,7 @@ static void drawFace() {
       break;
     }
 
-    case 9: {                                 // tidur zzz + sesekali mimpi
+    case 9: {
       spr.fillRect(L - 11, by + 2, 22, 4, FG);
       spr.fillRect(R - 11, by + 2, 22, 4, FG);
       spr.fillRect(cx - 4, my + 3, 8, 3, FG);
@@ -401,7 +563,7 @@ static void drawFace() {
       break;
     }
 
-    case 10:                                  // marah (dengan simbol urat merah)
+    case 10:
       wide(L, by - 8, 16, by);
       wide(R, by - 8, 16, by);
       spr.fillRect(L - 17, by - 20, 12, 4, FG);
@@ -416,7 +578,7 @@ static void drawFace() {
       angryVein(cx + 68, by - 26, RED);
       break;
 
-    case 11: {                                // ketawa
+    case 11: {
       int j = (loopCounter % 2) ? 2 : -1;
       arch(L, by + 6 + j, 19, 7);
       arch(R, by + 6 + j, 19, 7);
@@ -424,7 +586,7 @@ static void drawFace() {
       break;
     }
 
-    case 12: {                                // jatuh cinta (hati pink)
+    case 12: {
       int r = 11 + p / 2;
       heart(L, by - 8, r, PINK);
       heart(R, by - 8, r, PINK);
@@ -432,13 +594,13 @@ static void drawFace() {
       break;
     }
 
-    case 13:                                  // kedip sebelah
+    case 13:
       arch(L, by + 8, 18, 6);
       tall(R, by - 22, by + 22);
       smile(cx, my - 12, 13, 5);
       break;
 
-    case 14: {                                // nangis (air mata cyan)
+    case 14: {
       tall(L, by - 10, by + 12);
       tall(R, by - 10, by + 12);
       thickLine(L - 16, by - 36, L + 14, by - 44, 4);
@@ -452,13 +614,13 @@ static void drawFace() {
       break;
     }
 
-    case 15:                                  // pusing
+    case 15:
       spiral(L, by, loopCounter);
       spiral(R, by, loopCounter);
       wavy(cx, my + 2, 30, 4, 5);
       break;
 
-    case 16: {                                // bosan (pupil bergerak halus)
+    case 16: {
       int px = (int)roundf(curLookX * 0.7f);
       int lid = 18 + (100 - blinkPct) * 20 / 100;
       spr.fillCircle(L, by, 19, FG);
@@ -471,7 +633,7 @@ static void drawFace() {
       break;
     }
 
-    case 17:                                  // malu (pipi merona pink)
+    case 17:
       arch(L, by + 4, 17, 6);
       arch(R, by + 4, 17, 6);
       for (int i = 0; i < 3; i++) {
@@ -481,13 +643,13 @@ static void drawFace() {
       smile(cx, my - 6, 7, 3);
       break;
 
-    case 18:                                  // mata bintang (emas)
+    case 18:
       star(L, by, 22 + p / 2, GOLD);
       star(R, by, 22 + p / 2, GOLD);
       bigD(cx, my - 12, 14);
       break;
 
-    case 19:                                  // mati X_X
+    case 19:
       thickLine(L - 14, by - 14, L + 14, by + 14, 6);
       thickLine(L - 14, by + 14, L + 14, by - 14, 6);
       thickLine(R - 14, by - 14, R + 14, by + 14, 6);
@@ -497,7 +659,7 @@ static void drawFace() {
       spr.fillCircle(cx, my + 13, 6, PINK);
       break;
 
-    case 20: {                                // takut
+    case 20: {
       int dx = (loopCounter % 2) ? 2 : -2;
       int jx = (loopCounter % 3) - 1;
       ring(L + dx, by, 19, 6);
@@ -509,7 +671,7 @@ static void drawFace() {
       break;
     }
 
-    case 21: {                                // mikir
+    case 21: {
       tall(L + 8, by - 30, by + 8);
       tall(R + 8, by - 30, by + 8);
       thickLine(cx + 2, my + 4, cx + 16, my - 2, 4);
@@ -518,20 +680,20 @@ static void drawFace() {
       break;
     }
 
-    case 22:                                  // smirk
+    case 22:
       tall(L, by - 22, by + 22);
       tall(R, by - 6, by + 18);
       thickLine(cx - 12, my + 4, cx + 8, my + 4, 5);
       thickLine(cx + 8, my + 4, cx + 16, my - 4, 5);
       break;
 
-    case 23:                                  // tenang
+    case 23:
       smile(L, by - 4, 17, 6);
       smile(R, by - 4, 17, 6);
       smile(cx, my - 10, 12, 4);
       break;
 
-    case 24: {                                // cium (hati pink melayang)
+    case 24: {
       thickLine(L - 12, by - 14, L + 10, by, 6);
       thickLine(L + 10, by, L - 12, by + 14, 6);
       thickLine(R + 12, by - 14, R - 10, by, 6);
@@ -542,7 +704,7 @@ static void drawFace() {
       break;
     }
 
-    case 25: {                                // berbinar
+    case 25:
       tall(L, by - 22, by + 22);
       tall(R, by - 22, by + 22);
       star(L - 5, by - 10, 8 + (p > 0 ? 1 : 0), BG);
@@ -551,9 +713,8 @@ static void drawFace() {
       star(R - 5, by - 10, 4, GOLD);
       smile(cx, my - 8, 10, 4);
       break;
-    }
 
-    case 27: {                                // lemas
+    case 27: {
       int w = (loopCounter % 6 < 3) ? 0 : 1;
       spr.fillCircle(L, by + 14, 17, FG);
       spr.fillRect(L - 18, by - 4, 36, 18, BG);
@@ -563,7 +724,7 @@ static void drawFace() {
       break;
     }
 
-    case 28: {                                // minta cas
+    case 28: {
       int on = (loopCounter / 12) % 2;
       tall(L, by - 30, by - 16);
       tall(R, by - 30, by - 16);
@@ -575,7 +736,7 @@ static void drawFace() {
       break;
     }
 
-    case 29: {                                // tunjuk colokan
+    case 29: {
       int dx = -30;
       int nudge = ((loopCounter / 6) % 2) ? 5 : 0;
       tall(L + dx, by - 10, by + 12);
@@ -592,7 +753,7 @@ static void drawFace() {
       break;
     }
 
-    case 30: {                                // charging nyaman
+    case 30: {
       smile(L, by - 2, 16, 5);
       smile(R, by - 2, 16, 5);
       smile(cx, my - 10, 10, 4);
@@ -601,11 +762,14 @@ static void drawFace() {
       break;
     }
   }
+
+  drawAccessory();
+  drawWorldEvent();
 }
 
 static void squashRows(int c, int pct) {
   uint16_t* b = (uint16_t*)spr.getPointer();
-  if (!b || pct >= 100) return;
+  if (!b || pct >= 100 || pct < 12) return;
   for (int d = 0; d <= c; d++) {
     int dst = c - d, src = c - (d * 100) / pct;
     uint16_t* dp = b + dst * W;
@@ -620,25 +784,16 @@ static void squashRows(int c, int pct) {
   }
 }
 
-// efek glitch horizontal singkat
 static void applyGlitch() {
   uint16_t* b = (uint16_t*)spr.getPointer();
   if (!b) return;
   for (int band = 0; band < 4; band++) {
-    int y0 = random(10, H - 20);
-    int h = random(4, 12);
-    int shift = random(-14, 15);
+    int y0 = random(10, H - 20), h = random(4, 12), shift = random(-14, 15);
     if (shift == 0) continue;
     for (int y = y0; y < y0 + h && y < H; y++) {
       uint16_t* row = b + y * W;
-      if (shift > 0) {
-        memmove(row + shift, row, (W - shift) * 2);
-        memset(row, 0, shift * 2);
-      } else {
-        int s = -shift;
-        memmove(row, row + s, (W - s) * 2);
-        memset(row + W - s, 0, s * 2);
-      }
+      if (shift > 0) { memmove(row + shift, row, (W - shift) * 2); memset(row, 0, shift * 2); }
+      else { int s = -shift; memmove(row, row + s, (W - s) * 2); memset(row + W - s, 0, s * 2); }
     }
   }
 }
@@ -678,7 +833,7 @@ static void drawBrightnessOverlay() {
   int segW = 14, gap = 3, total = 10 * segW + 9 * gap;
   int sx = px + (pw - total) / 2, sy = py + 34;
   for (int i = 0; i < 10; i++) {
-    spr.fillRoundRect(sx + i * (segW + gap), sy, segW, 16, 3, i < brightness ? FG : (uint16_t)0x2104);
+    spr.fillRoundRect(sx + i * (segW + gap), sy, segW, 16, 3, i < brightness ? FG : DARK);
   }
   spr.setTextSize(1);
   const char* hint = "ATAS: terang    BAWAH: redup";
@@ -686,31 +841,36 @@ static void drawBrightnessOverlay() {
 }
 
 static void drawMiniGameOverlay() {
-  // Tampilkan target bintang di sisi kanan atas (BTN_POWER) atau kanan bawah (BTN_POKE)
-  int tx = W - 26;
-  int ty = (gameTarget == 0) ? 24 : (H - 24);
+  int tx = W - 26, ty = (gameTarget == 0) ? 24 : (H - 24);
   uint16_t c = (gameFeedback == 1) ? GREEN : (gameFeedback == -1 ? RED : GOLD);
   star(tx, ty, 12 + (SINE[sineIndex] > 0 ? 2 : 0), c);
-
-  // Indikator ronde di kiri atas
   for (int i = 0; i < 5; i++) {
-    uint16_t dc = (i < gameScore) ? GOLD : (i < gameRound ? GRAY : (uint16_t)0x2104);
+    uint16_t dc = (i < gameScore) ? GOLD : (i < gameRound ? GRAY : DARK);
     spr.fillCircle(12 + i * 11, 12, 3, dc);
   }
 }
 
-void render(int pct) {
+void render(int transPct) {
+  if (qrShowOn) {
+    drawQRScreen();
+    spr.pushSprite(0, 0);
+    return;
+  }
   drawFace();
-  if (pct < 100) squashRows(baseEyeY, pct);
+  int combinedPct = (transPct < 100) ? transPct : (int)roundf(squashF);
+  if (combinedPct < 100) squashRows(baseEyeY, combinedPct);
   if (glitchFrames > 0) { applyGlitch(); glitchFrames--; }
   if (setMode) drawBrightnessOverlay();
   else if (gameMode) drawMiniGameOverlay();
-  else if (battShowOn) drawBatteryOverlay(true);
-  else if (lowBattery && emojiState != 28 && (loopCounter / 12) % 2 == 0) drawBatteryOverlay(false);
+  else {
+    drawSpeechBubble();
+    if (battShowOn) drawBatteryOverlay(true);
+    else if (lowBattery && emojiState != 28 && (loopCounter / 12) % 2 == 0) drawBatteryOverlay(false);
+  }
   spr.pushSprite(0, 0);
 }
 
-// ================= NVS & baterai =================
+// ================= NVS, Baterai & Power =================
 
 static void savePetState() {
   prefs.putUChar("attn", (uint8_t)constrain(attention, 0, 100));
@@ -718,6 +878,8 @@ static void savePetState() {
   prefs.putUChar("aff",  (uint8_t)constrain(affection, 0, 100));
   prefs.putUChar("temp", (uint8_t)constrain(temper, 0, 100));
   prefs.putUChar("mood", (uint8_t)constrain(currentMood, 0, NUM_MOODS - 1));
+  prefs.putUShort("xp",  xp);
+  prefs.putUChar("acc",  accessory);
   stateDirty = false;
   lastStateSave = millis();
 }
@@ -728,6 +890,9 @@ static void loadPetState() {
   affection   = prefs.getUChar("aff", 50);
   temper      = prefs.getUChar("temp", 25);
   currentMood = prefs.getUChar("mood", 0) % NUM_MOODS;
+  xp          = prefs.getUShort("xp", 0);
+  level       = 1 + (xp / 100);
+  accessory   = prefs.getUChar("acc", 0) % 6;
 }
 
 static int pctFromMv(int mv) {
@@ -751,44 +916,30 @@ static void readBattery(bool first) {
   digitalWrite(BAT_EN, LOW);
   int mv = (int)(sum / 8) * 2;
   battValid = mv > 2800;
-  if (!battValid) {
-    lowBattery = false;
-    isCharging = false;
-    critCount = 0;
-    return;
-  }
+  if (!battValid) { lowBattery = false; isCharging = false; critCount = 0; return; }
   prevVbat = vbat;
   vbat = (first || vbat == 0) ? mv : (vbat * 7 + mv * 3) / 10;
   battPct = pctFromMv(vbat);
 
-  // Deteksi charging: tegangan > 4230mV (USB) atau naik konsisten >= 12mV
-  if (vbat > 4230) {
-    isCharging = true;
-    riseCount = 0;
-  } else if (!first && vbat - prevVbat >= 12) {
-    if (++riseCount >= 2) isCharging = true;
-  } else if (!first && prevVbat - vbat >= 10) {
-    riseCount = 0;
-    isCharging = false;
-  }
+  if (vbat > 4230) { isCharging = true; riseCount = 0; }
+  else if (!first && vbat - prevVbat >= 12) { if (++riseCount >= 2) isCharging = true; }
+  else if (!first && prevVbat - vbat >= 10) { riseCount = 0; isCharging = false; }
 
-  if (isCharging) {
-    lowBattery = false;
-    critCount = 0;
-  } else {
+  if (isCharging) { lowBattery = false; critCount = 0; }
+  else {
     if (!lowBattery && vbat < 3500) lowBattery = true;
     else if (lowBattery && vbat > 3600) lowBattery = false;
     if (vbat < 3300) critCount++; else critCount = 0;
   }
 }
 
-// ================= power =================
-
 static void powerOff() {
   savePetState();
+  if (wifiOn) { server.stop(); WiFi.softAPdisconnect(true); WiFi.mode(WIFI_OFF); }
   emojiState = 9;
   blinkPhase = 0;
   battShowOn = false;
+  qrShowOn = false;
   for (int i = 0; i < 22; i++) {
     zOffset = (zOffset + 1) % 28;
     loopCounter++;
@@ -808,7 +959,107 @@ static void powerOff() {
   esp_deep_sleep_start();
 }
 
-// ================= logika & Local AI =================
+// ================= Web Server (Wi-Fi Live Control) =================
+
+static void setupWebRoutes() {
+  server.on("/", []() { server.send_P(200, "text/html", WEB_HTML); });
+
+  server.on("/api/look", []() {
+    float x = server.hasArg("x") ? server.arg("x").toFloat() : 0.0f;
+    float y = server.hasArg("y") ? server.arg("y").toFloat() : 0.0f;
+    targetLookX = constrain(x, -1.0f, 1.0f) * 14.0f;
+    targetLookY = constrain(y, -1.0f, 1.0f) * 8.0f;
+    webLookUntil = millis() + 700;
+    lastInteractAt = millis();
+    if (qrShowOn) qrShowOn = false;
+    server.send(200, "text/plain", "ok");
+  });
+
+  server.on("/api/poke", []() {
+    lastInteractAt = millis();
+    doPoke();
+    server.send(200, "text/plain", "ok");
+  });
+
+  server.on("/api/say", []() {
+    if (server.hasArg("t")) {
+      String s = server.arg("t");
+      s.trim();
+      snprintf(speechText, sizeof speechText, "%s", s.c_str());
+      speechUntil = millis() + 5000;
+      bounce(-4.5f, 84.0f);
+      gainXP(5);
+    }
+    server.send(200, "text/plain", "ok");
+  });
+
+  server.on("/api/expr", []() {
+    int id = server.hasArg("id") ? server.arg("id").toInt() : 0;
+    if (id >= 0 && id <= 30) {
+      bounce(-3.5f, 88.0f);
+      go(id, 90);
+    }
+    server.send(200, "text/plain", "ok");
+  });
+
+  server.on("/api/event", []() {
+    int id = server.hasArg("id") ? server.arg("id").toInt() : 1;
+    startWorldEvent(constrain(id, 1, 3));
+    server.send(200, "text/plain", "ok");
+  });
+
+  server.on("/api/acc", []() {
+    int id = server.hasArg("id") ? server.arg("id").toInt() : 0;
+    accessory = (uint8_t)constrain(id, 0, 5);
+    stateDirty = true;
+    bounce(-4.0f, 86.0f);
+    server.send(200, "text/plain", "ok");
+  });
+
+  server.on("/api/state", []() {
+    char buf[96];
+    snprintf(buf, sizeof buf, "{\"lv\":%d,\"at\":%d,\"en\":%d,\"xp\":%d,\"bt\":%d}",
+             level, attention, energy, xp, battValid ? battPct : -1);
+    server.send(200, "application/json", buf);
+  });
+}
+
+static void toggleWifiPortal() {
+  if (!wifiOn) {
+    WiFi.mode(WIFI_AP);
+    WiFi.softAP("Emochi-Pet");
+    setupWebRoutes();
+    server.begin();
+    wifiOn = true;
+    qrShowOn = true;
+  } else {
+    server.stop();
+    WiFi.softAPdisconnect(true);
+    WiFi.mode(WIFI_OFF);
+    wifiOn = false;
+    qrShowOn = false;
+    bounce(-3.0f, 90.0f);
+  }
+}
+
+// ================= Logika, Physics, World Events & Local AI =================
+
+static void bounce(float impulse, float squashTarget) {
+  velY = impulse;
+  squashF = squashTarget;
+}
+
+static void gainXP(uint16_t amount) {
+  uint8_t oldLv = level;
+  xp += amount;
+  level = 1 + (xp / 100);
+  if (level > oldLv) {
+    if (level <= 5) accessory = level;
+    bounce(-6.0f, 76.0f);
+    go(18, 80);
+  }
+  stateDirty = true;
+}
 
 static void changeState(int s) {
   if (trans && transFrame <= 2) { pendingState = s; return; }
@@ -824,9 +1075,26 @@ static void go(int s, int react) {
   changeState(s);
 }
 
+static void startWorldEvent(int evt) {
+  worldEvent = evt;
+  if (evt == EVT_BUTTERFLY) {
+    evtX = 0; evtY = 40; evtTimer = 140;
+    go(1, 140);
+  } else if (evt == EVT_SNACK) {
+    evtX = centerX; evtY = H - 22; evtTimer = 100;
+    go(25, 100);
+    energy = min(100, energy + 12);
+    attention = min(100, attention + 10);
+    gainXP(8);
+  } else if (evt == EVT_RAIN) {
+    evtTimer = 130;
+    go(2, 30);
+  }
+}
+
 static int moodFromAttention() {
-  if (energy < 20) return 2;                          // lelah -> mengantuk
-  if (temper > 65 && attention < 50) return 3;        // gampang kesal
+  if (energy < 20) return 2;
+  if (temper > 65 && attention < 50) return 3;
   if (attention >= 70) return (affection >= 60 || random(0, 2)) ? 4 : 1;
   if (attention >= 40) return 0;
   if (attention >= 20) return 3;
@@ -834,28 +1102,23 @@ static int moodFromAttention() {
   return 2;
 }
 
-// Markov + Kepribadian: memilih ekspresi berikutnya secara kontekstual
 static int pickNextState() {
   if (isCharging && random(0, 4) == 0) return 30;
   if (energy < 18) return (emojiState == 3) ? 4 : ((emojiState == 4) ? 9 : 3);
 
-  // Rantai transisi alami (Markov sederhana)
   int r = random(0, 100);
-  if (emojiState == 21 && r < 45) return (r < 20) ? 2 : 1;       // mikir -> kaget / melirik
-  if (emojiState == 3  && r < 65) return 4;                      // menguap -> ngantuk
-  if (emojiState == 4  && r < 60) return 9;                      // ngantuk -> tidur
-  if (emojiState == 10 && r < 60) return (r < 30) ? 7 : 16;      // marah -> curiga / bosan
+  if (emojiState == 21 && r < 45) return (r < 20) ? 2 : 1;
+  if (emojiState == 3  && r < 65) return 4;
+  if (emojiState == 4  && r < 60) return 9;
+  if (emojiState == 10 && r < 60) return (r < 30) ? 7 : 16;
 
-  // Pool berbasis mood + bias kepribadian
   uint8_t cand[10];
   for (int i = 0; i < POOL_SIZE; i++) cand[i] = POOL[currentMood][i];
-  cand[8] = (affection >= 65) ? 6 : (temper >= 60 ? 7 : 0);      // bonus cool / curiga
-  cand[9] = (affection >= 60) ? 12 : (energy < 40 ? 3 : 8);      // bonus cinta / menguap / musik
+  cand[8] = (affection >= 65) ? 6 : (temper >= 60 ? 7 : 0);
+  cand[9] = (affection >= 60) ? 12 : (energy < 40 ? 3 : 8);
 
   int next = emojiState;
-  for (int t = 0; t < 6 && next == emojiState; t++) {
-    next = cand[random(0, 10)];
-  }
+  for (int t = 0; t < 6 && next == emojiState; t++) next = cand[random(0, 10)];
   return next;
 }
 
@@ -865,9 +1128,10 @@ static void startMiniGame() {
   gameScore = 0;
   gameFeedback = 0;
   gameTarget = random(0, 2);
-  gameTimer = 45;                                     // ~1.8 detik per ronde
+  gameTimer = 45;
   targetLookX = 10.0f;
   targetLookY = (gameTarget == 0) ? -8.0f : 8.0f;
+  bounce(-4.0f, 86.0f);
   go(1, 50);
 }
 
@@ -879,22 +1143,27 @@ static void finishMiniGame() {
     affection = min(100, affection + 6);
     temper    = max(0, temper - 5);
     energy    = max(0, energy - 5);
-    go((gameScore == 5) ? 6 : 18, 90);                // 5/5 = cool, >=3 = mata bintang
+    gainXP(20);
+    bounce(-6.0f, 78.0f);
+    go((gameScore == 5) ? 6 : 18, 90);
   } else {
     attention = min(100, attention + 8);
-    go(17, 70);                                       // malu
+    gainXP(6);
+    go(17, 70);
   }
-  stateDirty = true;
 }
 
 static void doPoke() {
   pressCount++;
   pressDecay = 60;
   bool lonely = attention < 25;
+  bounce(-5.0f, 80.0f);
+
   if (pressCount <= 2) {
     attention = min(100, attention + (lonely ? 25 : 8));
     affection = min(100, affection + 2);
     temper    = max(0, temper - 1);
+    gainXP(5);
   } else {
     temper    = min(100, temper + 4);
     affection = max(0, affection - 1);
@@ -911,7 +1180,7 @@ static void doPoke() {
     static const uint8_t joy[3] = {12, 25, 18};
     go(joy[random(0, 3)], 70);
   } else if (affection >= 75 && random(0, 3) == 0) {
-    go(24, 60);                                       // cium jika sudah sangat akrab
+    go(24, 60);
   } else {
     go(26, 50);
   }
@@ -951,6 +1220,7 @@ void setup() {
     while (true) delay(1000);
   }
 
+  initAmbient();
   debTop = prevTop = digitalRead(BTN_POWER);
   debBot = prevBot = digitalRead(BTN_POKE);
   readBattery(true);
@@ -959,6 +1229,8 @@ void setup() {
 }
 
 void loop() {
+  if (wifiOn) server.handleClient();
+
   uint32_t now = millis();
   if (now - lastFrame < 40) return;   // ~25 fps
   lastFrame = now;
@@ -973,8 +1245,7 @@ void loop() {
   if (now - topChangeAt >= 35) stableTop = debTop;
   if (now - botChangeAt >= 35) stableBot = debBot;
 
-  bool top = stableTop;
-  bool bot = stableBot;
+  bool top = stableTop, bot = stableBot;
   bool topPressed  = (!top && prevTop);
   bool botPressed  = (!bot && prevBot);
   bool botReleased = (bot && !prevBot);
@@ -984,28 +1255,39 @@ void loop() {
     if (idleSleepEntered) {
       idleSleepEntered = false;
       applyBrightness();
-      go(2, 40);                                      // kaget bangun
+      bounce(-4.0f, 86.0f);
+      go(2, 40);
+    }
+    if (qrShowOn && !comboActive) {
+      qrShowOn = false;
+      prevTop = top; prevBot = bot;
+      return;
     }
   }
 
-  // --- Combo: kedua tombol ditekan bersamaan -> Mini-Game ---
-  if (!setMode && !gameMode && !top && !bot && (topPressed || botPressed) && !comboHandled) {
-    comboHandled = true;
+  // --- Combo 2 tombol: tap (<600ms) = Mini-Game | tahan (>=800ms) = Wi-Fi QR ---
+  if (!setMode && !gameMode && !top && !bot && !comboActive) {
+    comboActive = true;
+    comboLongDone = false;
+    comboDownAt = now;
     haveTop = false;
     longDone = true;
     topLongDone = true;
-    startMiniGame();
   }
-  if (top && bot) comboHandled = false;
-
-  // --- Mode Mini-Game ---
-  if (gameMode) {
+  if (comboActive) {
+    if (!top && !bot && !comboLongDone && now - comboDownAt >= 800) {
+      comboLongDone = true;
+      toggleWifiPortal();
+    }
+    if (top && bot) {
+      if (!comboLongDone && now - comboDownAt < 600) startMiniGame();
+      comboActive = false;
+    }
+  } else if (gameMode) {
     if (gameFeedback != 0) {
       if (--gameTimer <= 0) {
-        gameRound++;
-        if (gameRound >= 5) {
-          finishMiniGame();
-        } else {
+        if (++gameRound >= 5) finishMiniGame();
+        else {
           gameFeedback = 0;
           gameTarget = random(0, 2);
           gameTimer = 45;
@@ -1016,7 +1298,7 @@ void loop() {
     } else {
       if (topPressed || botPressed) {
         int guess = topPressed ? 0 : 1;
-        if (guess == gameTarget) { gameScore++; gameFeedback = 1; }
+        if (guess == gameTarget) { gameScore++; gameFeedback = 1; bounce(-3.5f, 88.0f); }
         else { gameFeedback = -1; }
         gameTimer = 15;
       } else if (--gameTimer <= 0) {
@@ -1024,8 +1306,8 @@ void loop() {
         gameTimer = 15;
       }
     }
-  } else if (!comboHandled) {
-    // --- tombol atas: klik = info baterai | dobel klik = power off | tahan = kecerahan ---
+  } else {
+    // --- Tombol atas ---
     if (topPressed) {
       topDownAt = now;
       topLongDone = false;
@@ -1050,7 +1332,7 @@ void loop() {
       battShowOn = false;
     }
 
-    // --- tombol bawah: klik = colek | tahan = ganti mood | (mode kecerahan: redup) ---
+    // --- Tombol bawah ---
     if (botPressed) {
       botDownAt = now;
       longDone = false;
@@ -1068,6 +1350,7 @@ void loop() {
       moodHold = 1500;
       stateTimer = 100;
       stateDirty = true;
+      bounce(-3.0f, 90.0f);
     }
     if (botReleased && !longDone) doPoke();
   }
@@ -1075,7 +1358,6 @@ void loop() {
   prevTop = top;
   prevBot = bot;
 
-  // --- keluar mode kecerahan ---
   if (setMode && now > setUntil) {
     setMode = false;
     if (brightDirty) { prefs.putUChar("br", brightness); brightDirty = false; }
@@ -1088,12 +1370,11 @@ void loop() {
 
   if (pressDecay > 0) pressDecay--; else pressCount = 0;
 
-  // --- perhatian & energi ---
   if (++attnTimer >= 150) { attnTimer = 0; if (attention > 0) { attention--; stateDirty = true; } }
   if (++energyTimer >= 125) {
     energyTimer = 0;
     if (emojiState == 9 || emojiState == 23 || emojiState == 30) {
-      if (energy < 100) { energy += 2; if (energy > 100) energy = 100; stateDirty = true; }
+      if (energy < 100) { energy = min(100, energy + 2); stateDirty = true; }
     } else if (emojiState == 11 || emojiState == 15) {
       if (energy > 0) { energy--; stateDirty = true; }
     } else if (loopCounter % 2 == 0 && energy > 0) {
@@ -1101,11 +1382,9 @@ void loop() {
     }
   }
 
-  // --- simpan state berkala tiap 60 detik ---
   if (stateDirty && now - lastStateSave >= 60000) savePetState();
 
-  // --- idle auto-sleep (hanya saat pakai baterai) ---
-  if (battValid && !isCharging && !setMode && !gameMode) {
+  if (battValid && !isCharging && !wifiOn && !setMode && !gameMode) {
     uint32_t idle = now - lastInteractAt;
     if (idle >= IDLE_OFF_MS) powerOff();
     else if (idle >= IDLE_SLEEP_MS && !idleSleepEntered) {
@@ -1115,28 +1394,49 @@ void loop() {
     }
   }
 
-  // --- mood mengikuti perhatian & energi ---
   if (moodHold > 0) moodHold--;
   else if (moodTimer > 150) { moodTimer = 0; currentMood = moodFromAttention(); }
 
-  // --- baterai tiap ~8 detik ---
   if (loopCounter % 200 == 0) {
     readBattery(false);
     if (critCount >= 3) powerOff();
   }
 
-  // --- ganti ekspresi (Local AI Markov) ---
-  if (gameMode) {
-    // tetap di mode game
+  // --- Spontaneous World Events ---
+  if (worldEvent != EVT_NONE) {
+    if (worldEvent == EVT_BUTTERFLY) {
+      evtX += 2.2f;
+      evtY = 48.0f + sinf(loopCounter * 0.25f) * 24.0f;
+      targetLookX = constrain((evtX - centerX) / (W * 0.4f), -1.0f, 1.0f) * 12.0f;
+      targetLookY = constrain((evtY - centerY) / (H * 0.4f), -1.0f, 1.0f) * 6.0f;
+      if (evtX > W + 12 || --evtTimer <= 0) {
+        worldEvent = EVT_NONE;
+        gainXP(5);
+        go(25, 45);
+      }
+    } else if (worldEvent == EVT_SNACK) {
+      targetLookX = 0; targetLookY = 7.0f;
+      if (--evtTimer <= 0) { worldEvent = EVT_NONE; bounce(-4.0f, 86.0f); go(11, 45); }
+    } else if (worldEvent == EVT_RAIN) {
+      if (--evtTimer <= 0) { worldEvent = EVT_NONE; go(23, 40); }
+    }
+  } else if (!gameMode && !setMode && !qrShowOn && !lowBattery && !idleSleepEntered) {
+    if (--nextEvtIn <= 0) {
+      nextEvtIn = random(750, 1400);
+      startWorldEvent(random(1, 4));
+    }
+  }
+
+  // --- Ekspresi (Local AI Markov) ---
+  if (gameMode || worldEvent != EVT_NONE) {
+    // dikendalikan game / event
   } else if (reactionTimer > 0) {
     reactionTimer--;
   } else if (lowBattery) {
     static const uint8_t LOW_POOL[6] = {27, 28, 29, 28, 27, 29};
     bool isLow = emojiState == 27 || emojiState == 28 || emojiState == 29;
-    if (!isLow) {
-      stateTimer = 0;
-      changeState(27);
-    } else if (stateTimer > 100) {
+    if (!isLow) { stateTimer = 0; changeState(27); }
+    else if (stateTimer > 100) {
       stateTimer = 0;
       int next = emojiState;
       for (int t = 0; t < 4 && next == emojiState; t++) next = LOW_POOL[random(0, 6)];
@@ -1147,12 +1447,11 @@ void loop() {
     changeState(pickNextState());
   }
 
-  // --- kedip organik (termasuk double blink) ---
+  // --- Kedip organik ---
   if (!trans && reactionTimer == 0 && canBlink(emojiState)) {
     if (blinkPhase == 0 && blinkTimer > blinkCooldown) {
       if (random(1, 5) == 1) {
-        blinkPhase = 1;
-        blinkTimer = 0;
+        blinkPhase = 1; blinkTimer = 0;
         doubleBlinkPending = (random(0, 5) == 0);
         blinkCooldown = random(55, 115);
       }
@@ -1166,17 +1465,24 @@ void loop() {
     blinkPhase = 0; blinkTimer = 0;
   }
 
-  // --- zzz ---
   if (++zCounter >= 3) { zOffset = (zOffset + 1) % 28; zCounter = 0; }
 
-  // --- melayang (sine) ---
+  // --- Jelly / Spring Physics + Sine ---
   if (loopCounter % 2 == 0) sineIndex = (sineIndex + 1) % 14;
-  floatingY = SINE[sineIndex];
+  velY += (-0.28f * springY) - (0.24f * velY);
+  springY += velY;
+  eyeLagY += (-springY * 0.45f - eyeLagY) * 0.35f;
+
+  squashVel += (100.0f - squashF) * 0.25f - squashVel * 0.35f;
+  squashF += squashVel;
+  if (squashF > 100.0f) squashF = 100.0f;
+
+  floatingY = SINE[sineIndex] + (int)roundf(springY);
   baseEyeY = centerY + 1 + floatingY;
   mouthY = centerY + 37 + floatingY;
 
-  // --- lirikan mata halus (interpolasi 2D) ---
-  if (!gameMode && --nextLookIn <= 0) {
+  // --- Lirikan mata ---
+  if (!gameMode && worldEvent == EVT_NONE && now > webLookUntil && --nextLookIn <= 0) {
     nextLookIn = random(45, 130);
     int dir = random(0, 5);
     if (dir == 0)      { targetLookX = -10.0f; targetLookY = 0.0f; }
@@ -1185,16 +1491,15 @@ void loop() {
     else if (dir == 3) { targetLookX =   0.0f; targetLookY =  5.0f; }
     else               { targetLookX =   0.0f; targetLookY = 0.0f; }
   }
-  curLookX += (targetLookX - curLookX) * 0.22f;
-  curLookY += (targetLookY - curLookY) * 0.22f;
+  curLookX += (targetLookX - curLookX) * 0.24f;
+  curLookY += (targetLookY - curLookY) * 0.24f;
 
-  // --- transisi ---
-  int pct = 100;
+  int transPct = 100;
   if (trans) {
     if (transFrame == 2) emojiState = pendingState;
-    pct = TRANS_PCT[transFrame];
+    transPct = TRANS_PCT[transFrame];
     if (++transFrame >= 5) trans = false;
   }
 
-  render(pct);
+  render(transPct);
 }
