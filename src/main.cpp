@@ -1,13 +1,13 @@
 // Emochi - emoji ala Dasai Mochi untuk LilyGo T-Display (ESP32, 240x135)
-// Fitur: Jelly/Spring Physics, Dunia Hidup (kupu-kupu, ngemil, hujan), Aksesoris & Level,
-//        QR Code + Live Web Control (touchpad mata real-time & speech bubble),
-//        30+ ekspresi RGB565, Local AI (Markov + kepribadian + energi), Mini-Game 2 tombol.
+// Fitur: Tema warna Mochi (NVS), Jelly bounce halus, 30+ ekspresi proporsional,
+//        Local AI (Markov + kepribadian + energi), Mini-Game 2 tombol,
+//        QR Code + Live Touchpad, Speech Bubble, Jam Meja & Pomodoro (sinkron waktu dari HP).
 //
 // Kontrol:
 // - Tombol atas (GPIO35): klik = info baterai | dobel klik = power off | tahan = atur kecerahan
 // - Tombol bawah (GPIO0): klik = colek | tahan = ganti mood
 // - Combo tap (atas + bawah bersamaan <600ms): Mini-Game Tebak Arah
-// - Combo tahan (atas + bawah bersamaan >=800ms): Toggle Wi-Fi Live Control + QR Code
+// - Combo tahan (atas + bawah bersamaan >=800ms): Toggle Wi-Fi Studio + QR Code
 
 #include <Arduino.h>
 #include <TFT_eSPI.h>
@@ -32,16 +32,19 @@ TFT_eSprite spr(&tft);
 WebServer server(80);
 
 const uint16_t BG     = TFT_BLACK;
-const uint16_t FG     = TFT_WHITE;
 const uint16_t RED    = 0xF800;
 const uint16_t YEL    = 0xFFE0;
 const uint16_t GOLD   = 0xFEA0;
 const uint16_t PINK   = 0xFC9F;
 const uint16_t CYAN   = 0x5E7F;
-const uint16_t GREEN  = 0x07E0;
-const uint16_t ORANGE = 0xFD20;
+const uint16_t GREEN  = 0x57EA;
 const uint16_t GRAY   = 0x8C71;
 const uint16_t DARK   = 0x2104;
+
+// 5 tema warna utama wajah (tersimpan di NVS)
+const uint16_t THEMES[5] = {TFT_WHITE, 0x5E7F, 0xFC9F, 0x57EA, 0xFEA0};
+uint8_t themeId = 0;
+uint16_t FG = TFT_WHITE;
 
 // ---- ID ekspresi ----
 // 0 normal | 1 melirik | 2 kaget | 3 menguap | 4 ngantuk | 5 sedih | 6 cool | 7 curiga
@@ -73,10 +76,8 @@ bool doubleBlinkPending = false;
 int reactionTimer = 0, pressCount = 0, pressDecay = 0;
 int zOffset = 0, zCounter = 0;
 
-// Jelly / Spring-Damper Physics
+// Jelly bounce halus (hanya pada sumbu Y, tanpa mendistorsi proporsi piksel)
 float springY = 0.0f, velY = 0.0f;
-float eyeLagY = 0.0f;
-float squashF = 100.0f, squashVel = 0.0f;
 
 // Lirikan mata halus (2D)
 float curLookX = 0.0f, curLookY = 0.0f;
@@ -84,33 +85,31 @@ float targetLookX = 0.0f, targetLookY = 0.0f;
 int nextLookIn = 60;
 uint32_t webLookUntil = 0;
 
-int glitchFrames = 0;
-
 uint32_t lastFrame = 0, lastInteractAt = 0;
 const uint32_t IDLE_SLEEP_MS = 300000;
 const uint32_t IDLE_OFF_MS   = 330000;
 bool idleSleepEntered = false;
 
-// Local AI + Level & Aksesoris (NVS)
+// Local AI (tersimpan di NVS)
 int attention = 75, energy = 80, affection = 50, temper = 25;
 int attnTimer = 0, energyTimer = 0, moodHold = 0;
-uint16_t xp = 0;
-uint8_t level = 1, accessory = 0; // 0:polos, 1:beanie, 2:pita, 3:headset, 4:halo, 5:mahkota
 bool stateDirty = false;
 uint32_t lastStateSave = 0;
 
-// Ambient Background Particles
-struct AmbDot { int16_t x, y; int8_t vx, vy; uint8_t life; };
-AmbDot amb[14];
+// Ambient Background (bintang halus / hujan lembut)
+struct AmbDot { int16_t x, y; int8_t vy; uint8_t life; };
+AmbDot amb[12];
 
-// Spontaneous World Events
-enum WorldEvent { EVT_NONE = 0, EVT_BUTTERFLY = 1, EVT_SNACK = 2, EVT_RAIN = 3 };
-int worldEvent = EVT_NONE, evtTimer = 0, nextEvtIn = 900;
-float evtX = 0, evtY = 0;
+// Mode Layar: 0=Pet, 1=Jam Meja, 2=Pomodoro
+uint8_t displayMode = 0;
+bool timeSynced = false;
+uint32_t clockBaseSec = 0, clockSyncMs = 0;
+bool pomoBreak = false;
+uint32_t pomoEndMs = 0;
 
-// Wi-Fi Live Control & Speech Bubble
+// Wi-Fi Studio & Speech Bubble
 bool wifiOn = false, qrShowOn = false;
-char speechText[48] = "";
+char speechText[44] = "";
 uint32_t speechUntil = 0;
 
 // Tombol & Debounce
@@ -141,18 +140,19 @@ const uint8_t TRANS_PCT[5] = {75, 45, 20, 45, 75};
 bool gameMode = false;
 int gameRound = 0, gameScore = 0, gameTarget = 0, gameTimer = 0, gameFeedback = 0;
 
-// ================= deklarasi awal =================
-static void bounce(float impulse, float squashTarget);
 static void go(int s, int react);
-static void startWorldEvent(int evt);
-static void gainXP(uint16_t amount);
 static void doPoke();
 
 // ================= helper gambar =================
 
 static int blinkPct = 100;
 
-static void tall(int cx, int y1, int y2, uint16_t c = FG) {
+static void bounce(float impulse) {
+  velY = impulse;
+}
+
+static void tall(int cx, int y1, int y2, uint16_t c = 0) {
+  if (c == 0) c = FG;
   if (blinkPct < 100) {
     int tot = (y2 - y1) + 34;
     int nt = tot * blinkPct / 100;
@@ -167,13 +167,15 @@ static void tall(int cx, int y1, int y2, uint16_t c = FG) {
   spr.fillCircle(cx, y2, 17, c);
 }
 
-static void wide(int cx, int ry, int rh, int cy, uint16_t c = FG) {
+static void wide(int cx, int ry, int rh, int cy, uint16_t c = 0) {
+  if (c == 0) c = FG;
   spr.fillRect(cx - 17, ry, 34, rh, c);
   spr.fillCircle(cx - 17, cy, 8, c);
   spr.fillCircle(cx + 17, cy, 8, c);
 }
 
-static void thickLine(int x0, int y0, int x1, int y1, int t, uint16_t c = FG) {
+static void thickLine(int x0, int y0, int x1, int y1, int t, uint16_t c = 0) {
+  if (c == 0) c = FG;
   float dx = x1 - x0, dy = y1 - y0;
   float len = sqrtf(dx * dx + dy * dy);
   if (len > 0.5f) {
@@ -185,31 +187,34 @@ static void thickLine(int x0, int y0, int x1, int y1, int t, uint16_t c = FG) {
   spr.fillCircle(x1, y1, t / 2, c);
 }
 
-static void ring(int cx, int cy, int r, int th, uint16_t c = FG) {
+static void ring(int cx, int cy, int r, int th, uint16_t c = 0) {
+  if (c == 0) c = FG;
   spr.fillCircle(cx, cy, r, c);
   spr.fillCircle(cx, cy, r - th, BG);
 }
 
-static void arch(int cx, int cy, int r, int th, uint16_t c = FG) {
+static void arch(int cx, int cy, int r, int th, uint16_t c = 0) {
+  if (c == 0) c = FG;
   ring(cx, cy, r, th, c);
   spr.fillRect(cx - r - 1, cy + 1, 2 * r + 3, r + 2, BG);
 }
 
-static void smile(int cx, int cy, int r, int th, uint16_t c = FG) {
+static void smile(int cx, int cy, int r, int th, uint16_t c = 0) {
+  if (c == 0) c = FG;
   ring(cx, cy, r, th, c);
   spr.fillRect(cx - r - 1, cy - r - 1, 2 * r + 3, r + 1, BG);
 }
 
-static void bigD(int cx, int cy, int r, uint16_t c = FG) {
+static void bigD(int cx, int cy, int r, uint16_t c = 0) {
+  if (c == 0) c = FG;
   spr.fillCircle(cx, cy, r, c);
   spr.fillRect(cx - r - 1, cy - r - 1, 2 * r + 3, r + 1, BG);
 }
 
-static void heart(int cx, int cy, int r, uint16_t c = FG) {
+static void heart(int cx, int cy, int r, uint16_t c) {
   spr.fillCircle(cx - r, cy, r, c);
   spr.fillCircle(cx + r, cy, r, c);
-  int ex = (int)(1.707f * r);
-  int ey = (int)(0.707f * r);
+  int ex = (int)(1.707f * r), ey = (int)(0.707f * r);
   spr.fillRect(cx - r, cy, 2 * r + 1, ey + 1, c);
   spr.fillTriangle(cx - ex, cy + ey, cx + ex, cy + ey, cx, cy + (int)(2.414f * r), c);
 }
@@ -223,7 +228,8 @@ static void star(int cx, int cy, int s, uint16_t c) {
   spr.fillRect(cx - k, cy - k, 2 * k + 1, 2 * k + 1, c);
 }
 
-static void wavy(int cx, int y, int w, int amp, int segs, uint16_t c = FG) {
+static void wavy(int cx, int y, int w, int amp, int segs, uint16_t c = 0) {
+  if (c == 0) c = FG;
   int px = cx - w / 2, py = y - amp;
   for (int i = 1; i <= segs; i++) {
     int x = cx - w / 2 + (w * i) / segs;
@@ -233,23 +239,23 @@ static void wavy(int cx, int y, int w, int amp, int segs, uint16_t c = FG) {
   }
 }
 
-static void spiral(int cx, int cy, int phase, uint16_t c = FG) {
+static void spiral(int cx, int cy, int phase, uint16_t c = 0) {
+  if (c == 0) c = FG;
   int px = cx, py = cy;
   for (int i = 1; i < 38; i++) {
-    float a = i * 0.55f + phase * 0.35f;
-    float r = i * 0.47f;
+    float a = i * 0.55f + phase * 0.35f, r = i * 0.47f;
     int x = cx + (int)(cosf(a) * r), y = cy + (int)(sinf(a) * r);
     thickLine(px, py, x, y, 3, c);
     px = x; py = y;
   }
 }
 
-static void drop(int x, int y, uint16_t c = FG) {
+static void drop(int x, int y, uint16_t c) {
   spr.fillCircle(x, y, 5, c);
   spr.fillTriangle(x - 5, y - 1, x + 5, y - 1, x, y - 13, c);
 }
 
-static void qmark(int x, int y, int r, uint16_t c = FG) {
+static void qmark(int x, int y, int r, uint16_t c) {
   int th = r / 2;
   if (th < 3) th = 3;
   ring(x, y, r, th, c);
@@ -263,17 +269,6 @@ static void musicNote(int x, int y, uint16_t c) {
   spr.fillCircle(x, y, 4, c);
   spr.fillRect(x + 2, y - 12, 3, 12, c);
   spr.fillRect(x + 2, y - 12, 8, 3, c);
-}
-
-static void angryVein(int x, int y, uint16_t c) {
-  thickLine(x - 6, y - 2, x - 2, y - 2, 2, c);
-  thickLine(x - 2, y - 2, x - 2, y - 6, 2, c);
-  thickLine(x + 6, y - 2, x + 2, y - 2, 2, c);
-  thickLine(x + 2, y - 2, x + 2, y - 6, 2, c);
-  thickLine(x - 6, y + 4, x - 2, y + 4, 2, c);
-  thickLine(x - 2, y + 4, x - 2, y + 8, 2, c);
-  thickLine(x + 6, y + 4, x + 2, y + 4, 2, c);
-  thickLine(x + 2, y + 4, x + 2, y + 8, 2, c);
 }
 
 static void batteryIcon(int x, int y, int w, int h, int pct, uint16_t col) {
@@ -295,95 +290,38 @@ static bool canBlink(int s) {
   return s == 0 || s == 1 || s == 5 || s == 7 || s == 16 || s == 21 || s == 22 || s == 25;
 }
 
-// ================= ambient world, aksesoris & speech =================
+// ================= ambient, jam & speech =================
 
 static void initAmbient() {
-  for (int i = 0; i < 14; i++) {
+  for (int i = 0; i < 12; i++) {
     amb[i].x = random(0, W);
     amb[i].y = random(0, H);
-    amb[i].vx = random(-1, 2);
     amb[i].vy = random(1, 3);
-    amb[i].life = random(10, 80);
+    amb[i].life = random(10, 100);
   }
 }
 
 static void drawAmbientBg() {
-  bool rain = (worldEvent == EVT_RAIN) || (currentMood == 2 || currentMood == 5);
-  for (int i = 0; i < 14; i++) {
+  bool rain = (currentMood == 2 || currentMood == 5);
+  for (int i = 0; i < 12; i++) {
     if (rain) {
-      amb[i].y += amb[i].vy * 2 + 1;
-      amb[i].x -= 1;
+      amb[i].y += amb[i].vy + 1;
       if (amb[i].y >= H) { amb[i].y = 0; amb[i].x = random(0, W); }
-      if (amb[i].x < 0) amb[i].x = W - 1;
-      spr.drawFastVLine(amb[i].x, amb[i].y, 5, (worldEvent == EVT_RAIN) ? CYAN : DARK);
+      spr.drawFastVLine(amb[i].x, amb[i].y, 4, DARK);
     } else {
       amb[i].life++;
-      if ((amb[i].life / 12) % 3 != 0) {
-        uint16_t col = (currentMood == 1 || currentMood == 4) ? ((i % 3 == 0) ? GOLD : DARK) : DARK;
-        spr.drawPixel(amb[i].x, amb[i].y, col);
-      }
-      if (amb[i].life > 120) {
-        amb[i].x = random(0, W);
-        amb[i].y = random(0, H);
-        amb[i].life = 0;
-      }
+      if ((amb[i].life / 16) % 3 != 0) spr.drawPixel(amb[i].x, amb[i].y, DARK);
+      if (amb[i].life > 140) { amb[i].x = random(0, W); amb[i].y = random(0, H); amb[i].life = 0; }
     }
   }
 }
 
-static void drawAccessory() {
-  if (accessory == 0) return;
-  int topY = baseEyeY - 46 + (int)roundf(eyeLagY * 1.2f);
-  int cx = centerX;
-
-  switch (accessory) {
-    case 1: // Beanie
-      spr.fillCircle(cx, topY - 2, 24, RED);
-      spr.fillRect(cx - 26, topY - 2, 52, 26, BG);
-      spr.fillRoundRect(cx - 26, topY - 8, 52, 9, 4, FG);
-      spr.fillCircle(cx, topY - 25, 6, FG);
-      break;
-    case 2: // Pita
-      spr.fillTriangle(cx + 22, topY + 2, cx + 8, topY - 8, cx + 8, topY + 12, PINK);
-      spr.fillTriangle(cx + 22, topY + 2, cx + 36, topY - 8, cx + 36, topY + 12, PINK);
-      spr.fillCircle(cx + 22, topY + 2, 4, RED);
-      break;
-    case 3: // Headset Gaming
-      arch(cx, baseEyeY - 12 + (int)roundf(eyeLagY), 64, 5, CYAN);
-      spr.fillRoundRect(cx - 72, baseEyeY - 14, 12, 28, 5, CYAN);
-      spr.fillRoundRect(cx + 60, baseEyeY - 14, 12, 28, 5, CYAN);
-      break;
-    case 4: // Halo
-      spr.drawEllipse(cx, topY - 12, 22, 6, GOLD);
-      spr.drawEllipse(cx, topY - 13, 22, 6, YEL);
-      break;
-    case 5: // Mahkota
-      spr.fillRect(cx - 18, topY - 4, 36, 7, GOLD);
-      spr.fillTriangle(cx - 18, topY - 4, cx - 18, topY - 18, cx - 6, topY - 4, GOLD);
-      spr.fillTriangle(cx - 8, topY - 4, cx, topY - 22, cx + 8, topY - 4, YEL);
-      spr.fillTriangle(cx + 6, topY - 4, cx + 18, topY - 18, cx + 18, topY - 4, GOLD);
-      spr.fillCircle(cx, topY - 1, 2, RED);
-      break;
-  }
-}
-
-static void drawWorldEvent() {
-  if (worldEvent == EVT_BUTTERFLY) {
-    int bx = (int)evtX, by = (int)evtY;
-    int flap = (loopCounter % 6 < 3) ? 6 : 2;
-    spr.fillTriangle(bx, by, bx - 9, by - flap, bx - 7, by + 5, PINK);
-    spr.fillTriangle(bx, by, bx + 9, by - flap, bx + 7, by + 5, GOLD);
-    spr.fillCircle(bx, by, 2, FG);
-  } else if (worldEvent == EVT_SNACK) {
-    int sx = (int)evtX, sy = (int)evtY;
-    int bite = (evtTimer < 40) ? (40 - evtTimer) / 10 : 0;
-    if (bite < 4) {
-      spr.fillCircle(sx, sy, 13, ORANGE);
-      spr.fillCircle(sx, sy - 1, 10, PINK);
-      spr.fillCircle(sx, sy, 4, BG);
-      if (bite > 0) spr.fillCircle(sx + 8, sy - 4, 5 + bite, BG);
-    }
-  }
+static void getClockHM(int& hh, int& mm, int& ss) {
+  uint32_t elapsed = timeSynced ? ((millis() - clockSyncMs) / 1000) : (millis() / 1000);
+  uint32_t tot = (clockBaseSec + elapsed) % 86400;
+  hh = tot / 3600;
+  mm = (tot % 3600) / 60;
+  ss = tot % 60;
 }
 
 static void drawSpeechBubble() {
@@ -400,23 +338,20 @@ static void drawSpeechBubble() {
 
 static void drawQRScreen() {
   spr.fillSprite(BG);
-  int scale = 4;
-  int qrSize = 25 * scale; // 100px
+  int scale = 4, qrSize = 25 * scale;
   int qx = 12, qy = (H - qrSize) / 2;
-  spr.fillRoundRect(qx - 5, qy - 5, qrSize + 10, qrSize + 10, 6, FG);
+  spr.fillRoundRect(qx - 5, qy - 5, qrSize + 10, qrSize + 10, 6, TFT_WHITE);
   for (int r = 0; r < 25; r++) {
     uint32_t row = QR_URL[r];
     for (int c = 0; c < 25; c++) {
-      if ((row >> (24 - c)) & 1) {
-        spr.fillRect(qx + c * scale, qy + r * scale, scale, scale, BG);
-      }
+      if ((row >> (24 - c)) & 1) spr.fillRect(qx + c * scale, qy + r * scale, scale, scale, BG);
     }
   }
   int tx = qx + qrSize + 14;
   spr.setTextColor(CYAN, BG);
   spr.setTextSize(2);
   spr.drawString("Emochi", tx, 18, 1);
-  spr.setTextColor(FG, BG);
+  spr.setTextColor(TFT_WHITE, BG);
   spr.setTextSize(1);
   spr.drawString("1. WiFi: Emochi-Pet", tx, 48, 1);
   spr.drawString("2. Scan QR / buka:", tx, 64, 1);
@@ -432,8 +367,7 @@ static void drawFace() {
   spr.fillSprite(BG);
   drawAmbientBg();
 
-  int by = baseEyeY + (int)roundf(eyeLagY);
-  int my = mouthY + (int)roundf(eyeLagY * 0.8f);
+  int by = baseEyeY, my = mouthY;
   int cx = centerX, L = eyeL_X, R = eyeR_X;
   int p = SINE[sineIndex];
   int lx = (int)roundf(curLookX);
@@ -443,7 +377,7 @@ static void drawFace() {
 
   switch (emojiState) {
 
-    case 0:
+    case 0:                                   // normal
       tall(L + lx / 3, by - 22 + ly / 2, by + 22 + ly / 2);
       tall(R + lx / 3, by - 22 + ly / 2, by + 22 + ly / 2);
       spr.fillRect(cx - 9, my, 18, 6, FG);
@@ -451,34 +385,32 @@ static void drawFace() {
       spr.fillRect(cx + 8, my - 4, 5, 5, FG);
       break;
 
-    case 1:
+    case 1:                                   // melirik halus
       tall(L + lx, by - 22 + ly, by + 22 + ly);
       tall(R + lx, by - 22 + ly, by + 22 + ly);
       spr.fillRect(cx - 6, my, 12, 6, FG);
       break;
 
-    case 2:
-      ring(L, by, 21, 5, FG);
-      ring(R, by, 21, 5, FG);
-      spr.fillCircle(L + lx / 2, by + ly / 2, 5, FG);
-      spr.fillCircle(R + lx / 2, by + ly / 2, 5, FG);
-      spr.fillCircle(cx, my + 4, 7, FG);
-      thickLine(cx + 68, by - 34, cx + 68, by - 10, 5, GOLD);
-      spr.fillCircle(cx + 68, by, 3, GOLD);
+    case 2:                                   // kaget (gaya pil lebar + pupil kecil + mulut O)
+      tall(L, by - 26, by + 26);
+      tall(R, by - 26, by + 26);
+      spr.fillCircle(L + lx / 3, by + ly / 3, 6, BG);
+      spr.fillCircle(R + lx / 3, by + ly / 3, 6, BG);
+      spr.fillCircle(cx, my + 2, 7, FG);
+      spr.fillCircle(cx, my + 2, 3, BG);
       break;
 
-    case 3: {
-      int ph = (loopCounter % 40);
-      int mr = (ph < 20) ? (4 + ph / 2) : (14 - (ph - 20) / 2);
+    case 3: {                                 // menguap
+      int ph = (loopCounter % 44);
+      int mr = (ph < 22) ? (4 + ph / 3) : (11 - (ph - 22) / 3);
       if (mr < 4) mr = 4;
       smile(L, by - 4, 15, 5);
       smile(R, by - 4, 15, 5);
       spr.fillCircle(cx, my + 2, mr, FG);
-      drop(R + 22, by + 10, CYAN);
       break;
     }
 
-    case 26: {
+    case 26: {                                // bingung
       int t = ((loopCounter / 14) % 2) ? 4 : -4;
       tall(L + 5, by - 14 - t, by + 10 - t);
       tall(R + 5, by - 14 + t, by + 10 + t);
@@ -488,7 +420,7 @@ static void drawFace() {
       break;
     }
 
-    case 4:
+    case 4:                                   // mengantuk
       spr.fillRect(L - 17, by, 34, 26, FG);
       spr.fillCircle(L, by + 26, 17, FG);
       spr.fillRect(R - 17, by, 34, 26, FG);
@@ -496,7 +428,7 @@ static void drawFace() {
       spr.fillRect(cx - 9, my + 2, 18, 5, FG);
       break;
 
-    case 5:
+    case 5:                                   // sedih
       tall(L, by - 22, by + 33);
       tall(R, by - 22, by + 33);
       spr.fillRect(cx - 9, my + 6, 18, 5, FG);
@@ -504,31 +436,33 @@ static void drawFace() {
       spr.fillRect(cx + 4, my + 1, 5, 5, FG);
       break;
 
-    case 6: {
-      spr.fillRect(L - 24, by - 14, 46, 26, FG);
-      spr.fillRect(R - 22, by - 14, 46, 26, FG);
-      spr.fillRect(cx - 10, by - 10, 20, 6, FG);
-      int sh = (loopCounter * 3) % 52 - 16;
-      if (sh >= -12 && sh <= 26) {
-        thickLine(L - 14 + sh / 2, by - 10, L - 22 + sh / 2, by + 8, 4, CYAN);
-        thickLine(R - 12 + sh / 2, by - 10, R - 20 + sh / 2, by + 8, 4, CYAN);
+    case 6: {                                 // cool (kacamata rounded-pill ala mochi)
+      spr.fillRoundRect(L - 22, by - 14, 44, 28, 11, FG);
+      spr.fillRoundRect(R - 22, by - 14, 44, 28, 11, FG);
+      spr.fillRect(cx - 12, by - 8, 24, 5, FG);
+      spr.fillRoundRect(L - 16, by - 8, 32, 16, 6, BG);
+      spr.fillRoundRect(R - 16, by - 8, 32, 16, 6, BG);
+      int sh = (loopCounter * 2) % 36 - 8;
+      if (sh >= 0 && sh <= 20) {
+        thickLine(L - 10 + sh, by - 5, L - 14 + sh, by + 5, 3, FG);
+        thickLine(R - 10 + sh, by - 5, R - 14 + sh, by + 5, 3, FG);
       }
       thickLine(cx - 10, my + 4, cx + 8, my + 4, 5);
       thickLine(cx + 8, my + 4, cx + 16, my - 4, 5);
       break;
     }
 
-    case 7:
+    case 7:                                   // curiga
       tall(L, by - 22, by + 22);
       tall(R, by - 36, by + 8);
       spr.fillRect(cx - 8, my + 2, 16, 5, FG);
       break;
 
-    case 8: {
+    case 8: {                                 // vibing / musik
       int bop = (loopCounter % 12 < 6) ? -2 : 2;
-      arch(L, by + 6 + bop, 17, 6, FG);
-      arch(R, by + 6 - bop, 17, 6, FG);
-      smile(cx, my - 8, 12, 4, FG);
+      arch(L, by + 6 + bop, 17, 6);
+      arch(R, by + 6 - bop, 17, 6);
+      smile(cx, my - 8, 12, 4);
       int ny1 = by - 20 - ((loopCounter * 2) % 34);
       int ny2 = by - 10 - (((loopCounter + 8) * 2) % 34);
       musicNote(cx - 72 + SINE[sineIndex], ny1, CYAN);
@@ -536,34 +470,27 @@ static void drawFace() {
       break;
     }
 
-    case 9: {
+    case 9: {                                 // tidur zzz
       spr.fillRect(L - 11, by + 2, 22, 4, FG);
       spr.fillRect(R - 11, by + 2, 22, 4, FG);
       spr.fillRect(cx - 4, my + 3, 8, 3, FG);
-      if ((loopCounter / 80) % 3 == 2) {
-        int dy = by - 30 - (zOffset / 2);
-        spr.fillCircle(cx + 42, dy, 12, GRAY);
-        spr.fillCircle(cx + 42, dy, 10, BG);
-        heart(cx + 42, dy - 2, 3, PINK);
-      } else {
-        int z = zOffset;
-        spr.fillRect(cx + 14, by - 18 - z, 8, 2, FG);
-        spr.fillRect(cx + 18, by - 16 - z, 2, 2, FG);
-        spr.fillRect(cx + 16, by - 14 - z, 2, 2, FG);
-        spr.fillRect(cx + 14, by - 12 - z, 8, 2, FG);
-        spr.fillRect(cx + 20, by - 30 - z, 10, 2, FG);
-        spr.fillRect(cx + 25, by - 28 - z, 2, 3, FG);
-        spr.fillRect(cx + 23, by - 25 - z, 2, 3, FG);
-        spr.fillRect(cx + 20, by - 22 - z, 10, 2, FG);
-        spr.fillRect(cx + 10, by - 46 - z, 13, 2, FG);
-        spr.fillRect(cx + 17, by - 44 - z, 2, 4, FG);
-        spr.fillRect(cx + 14, by - 40 - z, 2, 4, FG);
-        spr.fillRect(cx + 10, by - 36 - z, 13, 2, FG);
-      }
+      int z = zOffset;
+      spr.fillRect(cx + 14, by - 18 - z, 8, 2, FG);
+      spr.fillRect(cx + 18, by - 16 - z, 2, 2, FG);
+      spr.fillRect(cx + 16, by - 14 - z, 2, 2, FG);
+      spr.fillRect(cx + 14, by - 12 - z, 8, 2, FG);
+      spr.fillRect(cx + 20, by - 30 - z, 10, 2, FG);
+      spr.fillRect(cx + 25, by - 28 - z, 2, 3, FG);
+      spr.fillRect(cx + 23, by - 25 - z, 2, 3, FG);
+      spr.fillRect(cx + 20, by - 22 - z, 10, 2, FG);
+      spr.fillRect(cx + 10, by - 46 - z, 13, 2, FG);
+      spr.fillRect(cx + 17, by - 44 - z, 2, 4, FG);
+      spr.fillRect(cx + 14, by - 40 - z, 2, 4, FG);
+      spr.fillRect(cx + 10, by - 36 - z, 13, 2, FG);
       break;
     }
 
-    case 10:
+    case 10:                                  // marah
       wide(L, by - 8, 16, by);
       wide(R, by - 8, 16, by);
       spr.fillRect(L - 17, by - 20, 12, 4, FG);
@@ -575,32 +502,31 @@ static void drawFace() {
       spr.fillRect(cx - 9, my, 18, 5, FG);
       spr.fillRect(cx - 13, my + 2, 5, 5, FG);
       spr.fillRect(cx + 8, my + 2, 5, 5, FG);
-      angryVein(cx + 68, by - 26, RED);
       break;
 
-    case 11: {
+    case 11: {                                // ketawa
       int j = (loopCounter % 2) ? 2 : -1;
       arch(L, by + 6 + j, 19, 7);
       arch(R, by + 6 + j, 19, 7);
-      bigD(cx, my - 14 + j, 17, PINK);
+      bigD(cx, my - 14 + j, 17);
       break;
     }
 
-    case 12: {
+    case 12: {                                // jatuh cinta
       int r = 11 + p / 2;
       heart(L, by - 8, r, PINK);
       heart(R, by - 8, r, PINK);
-      smile(cx, my - 8, 9, 4, FG);
+      smile(cx, my - 8, 9, 4);
       break;
     }
 
-    case 13:
+    case 13:                                  // kedip sebelah
       arch(L, by + 8, 18, 6);
       tall(R, by - 22, by + 22);
       smile(cx, my - 12, 13, 5);
       break;
 
-    case 14: {
+    case 14: {                                // nangis
       tall(L, by - 10, by + 12);
       tall(R, by - 10, by + 12);
       thickLine(L - 16, by - 36, L + 14, by - 44, 4);
@@ -614,13 +540,13 @@ static void drawFace() {
       break;
     }
 
-    case 15:
+    case 15:                                  // pusing
       spiral(L, by, loopCounter);
       spiral(R, by, loopCounter);
       wavy(cx, my + 2, 30, 4, 5);
       break;
 
-    case 16: {
+    case 16: {                                // bosan
       int px = (int)roundf(curLookX * 0.7f);
       int lid = 18 + (100 - blinkPct) * 20 / 100;
       spr.fillCircle(L, by, 19, FG);
@@ -633,7 +559,7 @@ static void drawFace() {
       break;
     }
 
-    case 17:
+    case 17:                                  // malu
       arch(L, by + 4, 17, 6);
       arch(R, by + 4, 17, 6);
       for (int i = 0; i < 3; i++) {
@@ -643,23 +569,23 @@ static void drawFace() {
       smile(cx, my - 6, 7, 3);
       break;
 
-    case 18:
+    case 18:                                  // mata bintang
       star(L, by, 22 + p / 2, GOLD);
       star(R, by, 22 + p / 2, GOLD);
       bigD(cx, my - 12, 14);
       break;
 
-    case 19:
+    case 19:                                  // mati X_X
       thickLine(L - 14, by - 14, L + 14, by + 14, 6);
       thickLine(L - 14, by + 14, L + 14, by - 14, 6);
       thickLine(R - 14, by - 14, R + 14, by + 14, 6);
       thickLine(R - 14, by + 14, R + 14, by - 14, 6);
       spr.fillRect(cx - 12, my, 24, 5, FG);
-      spr.fillRect(cx - 5, my + 4, 11, 9, PINK);
-      spr.fillCircle(cx, my + 13, 6, PINK);
+      spr.fillRect(cx - 5, my + 4, 11, 9, FG);
+      spr.fillCircle(cx, my + 13, 6, FG);
       break;
 
-    case 20: {
+    case 20: {                                // takut
       int dx = (loopCounter % 2) ? 2 : -2;
       int jx = (loopCounter % 3) - 1;
       ring(L + dx, by, 19, 6);
@@ -671,7 +597,7 @@ static void drawFace() {
       break;
     }
 
-    case 21: {
+    case 21: {                                // mikir
       tall(L + 8, by - 30, by + 8);
       tall(R + 8, by - 30, by + 8);
       thickLine(cx + 2, my + 4, cx + 16, my - 2, 4);
@@ -680,20 +606,20 @@ static void drawFace() {
       break;
     }
 
-    case 22:
+    case 22:                                  // smirk
       tall(L, by - 22, by + 22);
       tall(R, by - 6, by + 18);
       thickLine(cx - 12, my + 4, cx + 8, my + 4, 5);
       thickLine(cx + 8, my + 4, cx + 16, my - 4, 5);
       break;
 
-    case 23:
+    case 23:                                  // tenang
       smile(L, by - 4, 17, 6);
       smile(R, by - 4, 17, 6);
       smile(cx, my - 10, 12, 4);
       break;
 
-    case 24: {
+    case 24: {                                // cium
       thickLine(L - 12, by - 14, L + 10, by, 6);
       thickLine(L + 10, by, L - 12, by + 14, 6);
       thickLine(R + 12, by - 14, R - 10, by, 6);
@@ -704,17 +630,15 @@ static void drawFace() {
       break;
     }
 
-    case 25:
+    case 25:                                  // berbinar
       tall(L, by - 22, by + 22);
       tall(R, by - 22, by + 22);
       star(L - 5, by - 10, 8 + (p > 0 ? 1 : 0), BG);
       star(R - 5, by - 10, 8 + (p > 0 ? 1 : 0), BG);
-      star(L - 5, by - 10, 4, GOLD);
-      star(R - 5, by - 10, 4, GOLD);
       smile(cx, my - 8, 10, 4);
       break;
 
-    case 27: {
+    case 27: {                                // lemas
       int w = (loopCounter % 6 < 3) ? 0 : 1;
       spr.fillCircle(L, by + 14, 17, FG);
       spr.fillRect(L - 18, by - 4, 36, 18, BG);
@@ -724,7 +648,7 @@ static void drawFace() {
       break;
     }
 
-    case 28: {
+    case 28: {                                // minta cas
       int on = (loopCounter / 12) % 2;
       tall(L, by - 30, by - 16);
       tall(R, by - 30, by - 16);
@@ -736,9 +660,8 @@ static void drawFace() {
       break;
     }
 
-    case 29: {
-      int dx = -30;
-      int nudge = ((loopCounter / 6) % 2) ? 5 : 0;
+    case 29: {                                // tunjuk colokan
+      int dx = -30, nudge = ((loopCounter / 6) % 2) ? 5 : 0;
       tall(L + dx, by - 10, by + 12);
       tall(R + dx, by - 10, by + 12);
       thickLine(L + dx - 16, by - 36, L + dx + 14, by - 44, 4);
@@ -753,7 +676,7 @@ static void drawFace() {
       break;
     }
 
-    case 30: {
+    case 30: {                                // charging nyaman
       smile(L, by - 2, 16, 5);
       smile(R, by - 2, 16, 5);
       smile(cx, my - 10, 10, 4);
@@ -762,14 +685,64 @@ static void drawFace() {
       break;
     }
   }
+}
 
-  drawAccessory();
-  drawWorldEvent();
+static void drawClockMode() {
+  spr.fillSprite(BG);
+  drawAmbientBg();
+  int hh, mm, ss;
+  getClockHM(hh, mm, ss);
+  char buf[8];
+  snprintf(buf, sizeof buf, "%02d%c%02d", hh, (ss % 2) ? ':' : ' ', mm);
+
+  // Mata mochi kecil di bagian atas mengintip
+  int my = 30 + SINE[sineIndex] / 2;
+  int lx = (int)roundf(curLookX * 0.5f);
+  spr.fillRoundRect(centerX - 28 + lx, my - 12, 14, 24, 7, FG);
+  spr.fillRoundRect(centerX + 14 + lx, my - 12, 14, 24, 7, FG);
+
+  spr.setTextColor(FG, BG);
+  spr.setTextSize(4);
+  int tw = 5 * 24;
+  spr.drawString(buf, (W - tw) / 2, 68, 1);
+}
+
+static void drawPomodoroMode() {
+  spr.fillSprite(BG);
+  drawAmbientBg();
+  uint32_t now = millis();
+  if (now >= pomoEndMs) {
+    pomoBreak = !pomoBreak;
+    pomoEndMs = now + (pomoBreak ? 300000UL : 1500000UL);
+    bounce(-5.0f);
+  }
+  uint32_t rem = (pomoEndMs - now) / 1000;
+  uint32_t tot = pomoBreak ? 300 : 1500;
+  char buf[8];
+  snprintf(buf, sizeof buf, "%02lu:%02lu", rem / 60, rem % 60);
+
+  // Mata fokus / santai di atas
+  int my = 32 + SINE[sineIndex] / 2;
+  if (pomoBreak) {
+    arch(centerX - 24, my + 4, 12, 4, GREEN);
+    arch(centerX + 24, my + 4, 12, 4, GREEN);
+  } else {
+    spr.fillRoundRect(centerX - 28, my - 12, 14, 24, 7, FG);
+    spr.fillRoundRect(centerX + 14, my - 12, 14, 24, 7, FG);
+  }
+
+  spr.setTextColor(pomoBreak ? GREEN : FG, BG);
+  spr.setTextSize(4);
+  spr.drawString(buf, (W - 5 * 24) / 2, 66, 1);
+
+  int pw = ((W - 40) * (tot - rem)) / tot;
+  spr.fillRoundRect(20, H - 14, W - 40, 6, 3, DARK);
+  if (pw > 2) spr.fillRoundRect(20, H - 14, pw, 6, 3, pomoBreak ? GREEN : CYAN);
 }
 
 static void squashRows(int c, int pct) {
   uint16_t* b = (uint16_t*)spr.getPointer();
-  if (!b || pct >= 100 || pct < 12) return;
+  if (!b || pct >= 100) return;
   for (int d = 0; d <= c; d++) {
     int dst = c - d, src = c - (d * 100) / pct;
     uint16_t* dp = b + dst * W;
@@ -781,20 +754,6 @@ static void squashRows(int c, int pct) {
     uint16_t* dp = b + dst * W;
     if (src >= H) memset(dp, 0, W * 2);
     else memcpy(dp, b + src * W, W * 2);
-  }
-}
-
-static void applyGlitch() {
-  uint16_t* b = (uint16_t*)spr.getPointer();
-  if (!b) return;
-  for (int band = 0; band < 4; band++) {
-    int y0 = random(10, H - 20), h = random(4, 12), shift = random(-14, 15);
-    if (shift == 0) continue;
-    for (int y = y0; y < y0 + h && y < H; y++) {
-      uint16_t* row = b + y * W;
-      if (shift > 0) { memmove(row + shift, row, (W - shift) * 2); memset(row, 0, shift * 2); }
-      else { int s = -shift; memmove(row, row + s, (W - s) * 2); memset(row + W - s, 0, s * 2); }
-    }
   }
 }
 
@@ -856,10 +815,15 @@ void render(int transPct) {
     spr.pushSprite(0, 0);
     return;
   }
-  drawFace();
-  int combinedPct = (transPct < 100) ? transPct : (int)roundf(squashF);
-  if (combinedPct < 100) squashRows(baseEyeY, combinedPct);
-  if (glitchFrames > 0) { applyGlitch(); glitchFrames--; }
+  if (displayMode == 1 && !gameMode && !setMode) {
+    drawClockMode();
+  } else if (displayMode == 2 && !gameMode && !setMode) {
+    drawPomodoroMode();
+  } else {
+    drawFace();
+    if (transPct < 100) squashRows(baseEyeY, transPct);
+  }
+
   if (setMode) drawBrightnessOverlay();
   else if (gameMode) drawMiniGameOverlay();
   else {
@@ -878,8 +842,7 @@ static void savePetState() {
   prefs.putUChar("aff",  (uint8_t)constrain(affection, 0, 100));
   prefs.putUChar("temp", (uint8_t)constrain(temper, 0, 100));
   prefs.putUChar("mood", (uint8_t)constrain(currentMood, 0, NUM_MOODS - 1));
-  prefs.putUShort("xp",  xp);
-  prefs.putUChar("acc",  accessory);
+  prefs.putUChar("thm",  themeId);
   stateDirty = false;
   lastStateSave = millis();
 }
@@ -890,9 +853,8 @@ static void loadPetState() {
   affection   = prefs.getUChar("aff", 50);
   temper      = prefs.getUChar("temp", 25);
   currentMood = prefs.getUChar("mood", 0) % NUM_MOODS;
-  xp          = prefs.getUShort("xp", 0);
-  level       = 1 + (xp / 100);
-  accessory   = prefs.getUChar("acc", 0) % 6;
+  themeId     = prefs.getUChar("thm", 0) % 5;
+  FG = THEMES[themeId];
 }
 
 static int pctFromMv(int mv) {
@@ -937,6 +899,7 @@ static void powerOff() {
   savePetState();
   if (wifiOn) { server.stop(); WiFi.softAPdisconnect(true); WiFi.mode(WIFI_OFF); }
   emojiState = 9;
+  displayMode = 0;
   blinkPhase = 0;
   battShowOn = false;
   qrShowOn = false;
@@ -959,7 +922,7 @@ static void powerOff() {
   esp_deep_sleep_start();
 }
 
-// ================= Web Server (Wi-Fi Live Control) =================
+// ================= Web Server (Studio HP) =================
 
 static void setupWebRoutes() {
   server.on("/", []() { server.send_P(200, "text/html", WEB_HTML); });
@@ -987,39 +950,50 @@ static void setupWebRoutes() {
       s.trim();
       snprintf(speechText, sizeof speechText, "%s", s.c_str());
       speechUntil = millis() + 5000;
-      bounce(-4.5f, 84.0f);
-      gainXP(5);
+      bounce(-4.0f);
     }
     server.send(200, "text/plain", "ok");
   });
 
-  server.on("/api/expr", []() {
+  server.on("/api/theme", []() {
     int id = server.hasArg("id") ? server.arg("id").toInt() : 0;
-    if (id >= 0 && id <= 30) {
-      bounce(-3.5f, 88.0f);
-      go(id, 90);
-    }
-    server.send(200, "text/plain", "ok");
-  });
-
-  server.on("/api/event", []() {
-    int id = server.hasArg("id") ? server.arg("id").toInt() : 1;
-    startWorldEvent(constrain(id, 1, 3));
-    server.send(200, "text/plain", "ok");
-  });
-
-  server.on("/api/acc", []() {
-    int id = server.hasArg("id") ? server.arg("id").toInt() : 0;
-    accessory = (uint8_t)constrain(id, 0, 5);
+    themeId = (uint8_t)constrain(id, 0, 4);
+    FG = THEMES[themeId];
     stateDirty = true;
-    bounce(-4.0f, 86.0f);
+    bounce(-3.5f);
+    server.send(200, "text/plain", "ok");
+  });
+
+  server.on("/api/mode", []() {
+    int id = server.hasArg("id") ? server.arg("id").toInt() : 0;
+    displayMode = (uint8_t)constrain(id, 0, 2);
+    if (displayMode == 2) {
+      pomoBreak = false;
+      pomoEndMs = millis() + 1500000UL;
+    }
+    if (qrShowOn) qrShowOn = false;
+    bounce(-3.5f);
+    server.send(200, "text/plain", "ok");
+  });
+
+  server.on("/api/time", []() {
+    int h = server.hasArg("h") ? server.arg("h").toInt() : 0;
+    int m = server.hasArg("m") ? server.arg("m").toInt() : 0;
+    int s = server.hasArg("s") ? server.arg("s").toInt() : 0;
+    clockBaseSec = (uint32_t)constrain(h, 0, 23) * 3600UL +
+                   (uint32_t)constrain(m, 0, 59) * 60UL +
+                   (uint32_t)constrain(s, 0, 59);
+    clockSyncMs = millis();
+    timeSynced = true;
     server.send(200, "text/plain", "ok");
   });
 
   server.on("/api/state", []() {
+    int hh, mm, ss;
+    getClockHM(hh, mm, ss);
     char buf[96];
-    snprintf(buf, sizeof buf, "{\"lv\":%d,\"at\":%d,\"en\":%d,\"xp\":%d,\"bt\":%d}",
-             level, attention, energy, xp, battValid ? battPct : -1);
+    snprintf(buf, sizeof buf, "{\"at\":%d,\"en\":%d,\"bt\":%d,\"tm\":\"%02d:%02d\"}",
+             attention, energy, battValid ? battPct : -1, hh, mm);
     server.send(200, "application/json", buf);
   });
 }
@@ -1038,28 +1012,11 @@ static void toggleWifiPortal() {
     WiFi.mode(WIFI_OFF);
     wifiOn = false;
     qrShowOn = false;
-    bounce(-3.0f, 90.0f);
+    bounce(-3.0f);
   }
 }
 
-// ================= Logika, Physics, World Events & Local AI =================
-
-static void bounce(float impulse, float squashTarget) {
-  velY = impulse;
-  squashF = squashTarget;
-}
-
-static void gainXP(uint16_t amount) {
-  uint8_t oldLv = level;
-  xp += amount;
-  level = 1 + (xp / 100);
-  if (level > oldLv) {
-    if (level <= 5) accessory = level;
-    bounce(-6.0f, 76.0f);
-    go(18, 80);
-  }
-  stateDirty = true;
-}
+// ================= Logika & Local AI =================
 
 static void changeState(int s) {
   if (trans && transFrame <= 2) { pendingState = s; return; }
@@ -1075,24 +1032,12 @@ static void go(int s, int react) {
   changeState(s);
 }
 
-static void startWorldEvent(int evt) {
-  worldEvent = evt;
-  if (evt == EVT_BUTTERFLY) {
-    evtX = 0; evtY = 40; evtTimer = 140;
-    go(1, 140);
-  } else if (evt == EVT_SNACK) {
-    evtX = centerX; evtY = H - 22; evtTimer = 100;
-    go(25, 100);
-    energy = min(100, energy + 12);
-    attention = min(100, attention + 10);
-    gainXP(8);
-  } else if (evt == EVT_RAIN) {
-    evtTimer = 130;
-    go(2, 30);
-  }
-}
-
 static int moodFromAttention() {
+  if (timeSynced) {
+    int hh, mm, ss;
+    getClockHM(hh, mm, ss);
+    if (hh >= 23 || hh < 5) return 2;                 // malam -> cenderung mengantuk
+  }
   if (energy < 20) return 2;
   if (temper > 65 && attention < 50) return 3;
   if (attention >= 70) return (affection >= 60 || random(0, 2)) ? 4 : 1;
@@ -1131,7 +1076,7 @@ static void startMiniGame() {
   gameTimer = 45;
   targetLookX = 10.0f;
   targetLookY = (gameTarget == 0) ? -8.0f : 8.0f;
-  bounce(-4.0f, 86.0f);
+  bounce(-4.0f);
   go(1, 50);
 }
 
@@ -1143,27 +1088,25 @@ static void finishMiniGame() {
     affection = min(100, affection + 6);
     temper    = max(0, temper - 5);
     energy    = max(0, energy - 5);
-    gainXP(20);
-    bounce(-6.0f, 78.0f);
+    bounce(-6.0f);
     go((gameScore == 5) ? 6 : 18, 90);
   } else {
     attention = min(100, attention + 8);
-    gainXP(6);
     go(17, 70);
   }
+  stateDirty = true;
 }
 
 static void doPoke() {
   pressCount++;
   pressDecay = 60;
   bool lonely = attention < 25;
-  bounce(-5.0f, 80.0f);
+  bounce(-4.5f);
 
   if (pressCount <= 2) {
     attention = min(100, attention + (lonely ? 25 : 8));
     affection = min(100, affection + 2);
     temper    = max(0, temper - 1);
-    gainXP(5);
   } else {
     temper    = min(100, temper + 4);
     affection = max(0, affection - 1);
@@ -1171,7 +1114,6 @@ static void doPoke() {
   stateDirty = true;
 
   if (pressCount >= 5) {
-    glitchFrames = 3;
     energy = max(0, energy - 3);
     go(15, 80);
   } else if (pressCount >= 3) {
@@ -1255,7 +1197,7 @@ void loop() {
     if (idleSleepEntered) {
       idleSleepEntered = false;
       applyBrightness();
-      bounce(-4.0f, 86.0f);
+      bounce(-4.0f);
       go(2, 40);
     }
     if (qrShowOn && !comboActive) {
@@ -1298,7 +1240,7 @@ void loop() {
     } else {
       if (topPressed || botPressed) {
         int guess = topPressed ? 0 : 1;
-        if (guess == gameTarget) { gameScore++; gameFeedback = 1; bounce(-3.5f, 88.0f); }
+        if (guess == gameTarget) { gameScore++; gameFeedback = 1; bounce(-3.5f); }
         else { gameFeedback = -1; }
         gameTimer = 15;
       } else if (--gameTimer <= 0) {
@@ -1350,7 +1292,7 @@ void loop() {
       moodHold = 1500;
       stateTimer = 100;
       stateDirty = true;
-      bounce(-3.0f, 90.0f);
+      bounce(-3.0f);
     }
     if (botReleased && !longDone) doPoke();
   }
@@ -1402,34 +1344,8 @@ void loop() {
     if (critCount >= 3) powerOff();
   }
 
-  // --- Spontaneous World Events ---
-  if (worldEvent != EVT_NONE) {
-    if (worldEvent == EVT_BUTTERFLY) {
-      evtX += 2.2f;
-      evtY = 48.0f + sinf(loopCounter * 0.25f) * 24.0f;
-      targetLookX = constrain((evtX - centerX) / (W * 0.4f), -1.0f, 1.0f) * 12.0f;
-      targetLookY = constrain((evtY - centerY) / (H * 0.4f), -1.0f, 1.0f) * 6.0f;
-      if (evtX > W + 12 || --evtTimer <= 0) {
-        worldEvent = EVT_NONE;
-        gainXP(5);
-        go(25, 45);
-      }
-    } else if (worldEvent == EVT_SNACK) {
-      targetLookX = 0; targetLookY = 7.0f;
-      if (--evtTimer <= 0) { worldEvent = EVT_NONE; bounce(-4.0f, 86.0f); go(11, 45); }
-    } else if (worldEvent == EVT_RAIN) {
-      if (--evtTimer <= 0) { worldEvent = EVT_NONE; go(23, 40); }
-    }
-  } else if (!gameMode && !setMode && !qrShowOn && !lowBattery && !idleSleepEntered) {
-    if (--nextEvtIn <= 0) {
-      nextEvtIn = random(750, 1400);
-      startWorldEvent(random(1, 4));
-    }
-  }
-
-  // --- Ekspresi (Local AI Markov) ---
-  if (gameMode || worldEvent != EVT_NONE) {
-    // dikendalikan game / event
+  if (gameMode) {
+    // dikendalikan mini-game
   } else if (reactionTimer > 0) {
     reactionTimer--;
   } else if (lowBattery) {
@@ -1447,7 +1363,6 @@ void loop() {
     changeState(pickNextState());
   }
 
-  // --- Kedip organik ---
   if (!trans && reactionTimer == 0 && canBlink(emojiState)) {
     if (blinkPhase == 0 && blinkTimer > blinkCooldown) {
       if (random(1, 5) == 1) {
@@ -1467,22 +1382,17 @@ void loop() {
 
   if (++zCounter >= 3) { zOffset = (zOffset + 1) % 28; zCounter = 0; }
 
-  // --- Jelly / Spring Physics + Sine ---
+  // --- Jelly bounce halus ---
   if (loopCounter % 2 == 0) sineIndex = (sineIndex + 1) % 14;
   velY += (-0.28f * springY) - (0.24f * velY);
   springY += velY;
-  eyeLagY += (-springY * 0.45f - eyeLagY) * 0.35f;
-
-  squashVel += (100.0f - squashF) * 0.25f - squashVel * 0.35f;
-  squashF += squashVel;
-  if (squashF > 100.0f) squashF = 100.0f;
 
   floatingY = SINE[sineIndex] + (int)roundf(springY);
   baseEyeY = centerY + 1 + floatingY;
   mouthY = centerY + 37 + floatingY;
 
-  // --- Lirikan mata ---
-  if (!gameMode && worldEvent == EVT_NONE && now > webLookUntil && --nextLookIn <= 0) {
+  // --- Lirikan mata halus ---
+  if (!gameMode && now > webLookUntil && --nextLookIn <= 0) {
     nextLookIn = random(45, 130);
     int dir = random(0, 5);
     if (dir == 0)      { targetLookX = -10.0f; targetLookY = 0.0f; }
